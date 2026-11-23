@@ -108,12 +108,14 @@ public:
   URGCWrapper(
     const EthernetConnection & connection,
     bool & using_intensity, bool & using_multiecho,
-    const rclcpp::Logger & logger = rclcpp::get_logger("urg_c_wrapper"));
+    const rclcpp::Logger & logger = rclcpp::get_logger("urg_c_wrapper"),
+    bool debug_connection = false);
 
   URGCWrapper(
     const SerialConnection & connection,
     bool & using_intensity, bool & using_multiecho,
-    const rclcpp::Logger & logger = rclcpp::get_logger("urg_c_wrapper"));
+    const rclcpp::Logger & logger = rclcpp::get_logger("urg_c_wrapper"),
+    bool debug_connection = false);
 
   ~URGCWrapper();
 
@@ -257,6 +259,8 @@ private:
 
   /// Logger object used for debug info
   rclcpp::Logger logger_;
+  bool debug_connection_;
+  bool received_scan_{false};
 };
 }  // namespace urg_node
 

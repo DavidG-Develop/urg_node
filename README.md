@@ -132,3 +132,23 @@ If you don't receive any answer, you might have a connection problem or the IP o
 ```
 ros2 run urg_node urg_node_driver --ros-args --params-file path/to/my/file.yaml
 ```
+
+### Connection debugging
+
+Set `debug_connection: true` in the node parameters before loading the component
+(default: `false`). This startup-only parameter enables additional INFO/WARN
+messages at the normal logger level; ROS DEBUG verbosity is not required.
+
+```yaml
+/nav/hokuyo_rear_left:
+  ros__parameters:
+    debug_connection: true
+```
+
+The driver logs open duration and URG return/error values, measurement start/stop,
+the first successful scan after each start, and failed scan reads for both single
+and multi-echo modes. Scan errors are captured before subsequent status requests.
+No per-scan success logging or extra sensor requests are added. Recovery behavior
+is unchanged. Open failures report the URG library error, not socket `errno`:
+the library does not preserve the underlying socket error for this wrapper.
+Keep a packet capture when investigating loss of ARP/TCP connectivity.

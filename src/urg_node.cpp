@@ -104,6 +104,8 @@ void UrgNode::initSetup()
   skip_ = this->declare_parameter<int>("skip", skip_);
   cluster_ = this->declare_parameter<int>("cluster", cluster_);
 
+  debug_connection_ = this->declare_parameter<bool>("debug_connection", false);
+
   // Set up publishers and diagnostics updaters, we only need one
   if (publish_multiecho_) {
     echoes_pub_ =
@@ -423,13 +425,13 @@ bool UrgNode::connect()
       urg_.reset(
         new urg_node::URGCWrapper(
           connection,
-          publish_intensity_, publish_multiecho_, this->get_logger()));
+          publish_intensity_, publish_multiecho_, this->get_logger(), debug_connection_));
     } else {
       SerialConnection connection{serial_port_, serial_baud_};
       urg_.reset(
         new urg_node::URGCWrapper(
           connection,
-          publish_intensity_, publish_multiecho_, this->get_logger()));
+          publish_intensity_, publish_multiecho_, this->get_logger(), debug_connection_));
     }
 
     std::stringstream ss;

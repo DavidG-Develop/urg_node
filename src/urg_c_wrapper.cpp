@@ -47,7 +47,7 @@ namespace urg_node
 
 URGCWrapper::URGCWrapper(
   const EthernetConnection & connection, bool & using_intensity,
-  bool & using_multiecho, const rclcpp::Logger & logger)
+  bool & using_multiecho, const rclcpp::Logger & logger, bool debug_connection)
 : ip_address_(connection.ip_address),
   ip_port_(connection.ip_port),
   serial_port_(""),
@@ -56,14 +56,25 @@ URGCWrapper::URGCWrapper(
   use_multiecho_(using_multiecho),
   system_latency_(std::chrono::seconds(0)),
   user_latency_(std::chrono::seconds(0)),
-  logger_(logger)
+  logger_(logger),
+  debug_connection_(debug_connection)
 {
   (void) adj_alpha_;
 
   long baudrate_or_port = (long)ip_port_;  // NOLINT
   const char * device = ip_address_.c_str();
 
+  if (debug_connection_) {
+    RCLCPP_INFO(logger_, "URG debug: opening %s:%ld", device, baudrate_or_port);
+  }
+  const auto open_start = std::chrono::steady_clock::now();
   int result = urg_open(&urg_, URG_ETHERNET, device, baudrate_or_port);
+  if (debug_connection_) {
+    RCLCPP_INFO(
+      logger_, "URG debug: open result=%d error=%s elapsed_ms=%.1f", result,
+      urg_error(&urg_), std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - open_start).count());
+  }
   if (result < 0) {
     std::stringstream ss;
     ss << "Could not open network Hokuyo:\n";
@@ -77,7 +88,8 @@ URGCWrapper::URGCWrapper(
 
 URGCWrapper::URGCWrapper(
   const SerialConnection & connection,
-  bool & using_intensity, bool & using_multiecho, const rclcpp::Logger & logger)
+  bool & using_intensity, bool & using_multiecho, const rclcpp::Logger & logger,
+  bool debug_connection)
 : ip_address_(""),
   ip_port_(0),
   serial_port_(connection.serial_port),
@@ -86,14 +98,25 @@ URGCWrapper::URGCWrapper(
   use_multiecho_(using_multiecho),
   system_latency_(std::chrono::seconds(0)),
   user_latency_(std::chrono::seconds(0)),
-  logger_(logger)
+  logger_(logger),
+  debug_connection_(debug_connection)
 {
   (void) adj_alpha_;
 
   long baudrate_or_port = (long)serial_baud_;  // NOLINT
   const char * device = serial_port_.c_str();
 
+  if (debug_connection_) {
+    RCLCPP_INFO(logger_, "URG debug: opening %s:%ld", device, baudrate_or_port);
+  }
+  const auto open_start = std::chrono::steady_clock::now();
   int result = urg_open(&urg_, URG_SERIAL, device, baudrate_or_port);
+  if (debug_connection_) {
+    RCLCPP_INFO(
+      logger_, "URG debug: open result=%d error=%s elapsed_ms=%.1f", result,
+      urg_error(&urg_), std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - open_start).count());
+  }
   if (result < 0) {
     std::stringstream ss;
     ss << "Could not open serial Hokuyo:\n";
@@ -173,6 +196,12 @@ void URGCWrapper::start()
 {
   if (!started_) {
     int result = urg_start_measurement(&urg_, measurement_type_, 0, skip_);
+    if (debug_connection_) {
+      RCLCPP_INFO(
+        logger_, "URG debug: start type=%d skip=%d result=%d error=%s",
+        static_cast<int>(measurement_type_), skip_, result, urg_error(&urg_));
+    }
+    received_scan_ = false;
     if (result < 0) {
       std::stringstream ss;
       ss << "Could not start Hokuyo measurement:\n";
@@ -191,7 +220,12 @@ void URGCWrapper::start()
 
 void URGCWrapper::stop()
 {
-  urg_stop_measurement(&urg_);
+  const int result = urg_stop_measurement(&urg_);
+  if (debug_connection_) {
+    RCLCPP_INFO(
+      logger_, "URG debug: stop result=%d error=%s started=%d received_scan=%d",
+      result, urg_error(&urg_), started_, received_scan_);
+  }
   started_ = false;
 }
 
@@ -199,6 +233,9 @@ URGCWrapper::~URGCWrapper()
 {
   stop();
   urg_close(&urg_);
+  if (debug_connection_) {
+    RCLCPP_INFO(logger_, "URG debug: connection closed");
+  }
 }
 
 bool URGCWrapper::grabScan(sensor_msgs::msg::LaserScan & msg)
@@ -225,8 +262,17 @@ bool URGCWrapper::grabScan(sensor_msgs::msg::LaserScan & msg)
     num_beams = urg_get_distance(&urg_, &data_[0], &time_stamp, &system_time_stamp);
   }
   if (num_beams <= 0) {
+    if (debug_connection_) {
+      RCLCPP_WARN(
+        logger_, "URG debug: scan result=%d error=%s type=%d received_scan=%d",
+        num_beams, urg_error(&urg_), static_cast<int>(measurement_type_), received_scan_);
+    }
     return false;
   }
+  if (debug_connection_ && !received_scan_) {
+    RCLCPP_INFO(logger_, "URG debug: first scan received, beams=%d", num_beams);
+  }
+  received_scan_ = true;
 
   // Fill scan
   builtin_interfaces::msg::Time stampTime = rclcpp::Time(static_cast<int64_t>(system_time_stamp)) +
@@ -276,8 +322,17 @@ bool URGCWrapper::grabScan(sensor_msgs::msg::MultiEchoLaserScan & msg)
     num_beams = urg_get_multiecho(&urg_, &data_[0], &time_stamp, &system_time_stamp);
   }
   if (num_beams <= 0) {
+    if (debug_connection_) {
+      RCLCPP_WARN(
+        logger_, "URG debug: scan result=%d error=%s type=%d received_scan=%d",
+        num_beams, urg_error(&urg_), static_cast<int>(measurement_type_), received_scan_);
+    }
     return false;
   }
+  if (debug_connection_ && !received_scan_) {
+    RCLCPP_INFO(logger_, "URG debug: first scan received, beams=%d", num_beams);
+  }
+  received_scan_ = true;
 
   // Fill scan
   // (uses vector.reserve wherever possible to avoid initalization and unecessary memory expansion)

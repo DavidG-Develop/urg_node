@@ -16,3 +16,4 @@ urg_node:
     publish_multiecho: false
     cluster: 1
     skip: 0
+    debug_connection: false

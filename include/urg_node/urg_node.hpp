@@ -147,6 +147,7 @@ private:
   double diagnostics_tolerance_;
   double diagnostics_window_time_;
   bool detailed_status_;
+  bool debug_connection_{false};
   double angle_min_;
   double angle_max_;
   /**
