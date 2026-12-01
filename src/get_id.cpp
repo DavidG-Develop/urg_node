@@ -32,142 +32,52 @@
 *  POSSIBILITY OF SUCH DAMAGE.
 *********************************************************************/
 
-#include <assert.h>
-#include <fcntl.h>
-#include <stdio.h>
-#include <stdlib.h>
-
-#include <memory>
+#include <charconv>
+#include <chrono>
+#include <cstdio>
 #include <string>
-#include <vector>
+#include <thread>
 
 #include "urg_node/urg_c_wrapper.hpp"
-
-#include "rclcpp/rclcpp.hpp"
-
-#ifdef _WIN32
-  #include <io.h>
-  #define pipe(X) _pipe(X, 4096, O_BINARY)
-  #define fileno _fileno
-  #define dup2 _dup2
-  #define read _read
-#elif  __linux__ || __unix || __unix__ || __APPLE__
-  #include <unistd.h>
-#endif
-
-std::vector<std::string> & split(
-  const std::string & s, char delim,
-  std::vector<std::string> & elems)
-{
-  std::stringstream ss(s);
-  std::string item;
-  while (std::getline(ss, item, delim)) {
-    elems.push_back(item);
-  }
-  return elems;
-}
-
-std::vector<std::string> split(const std::string & s, char delim)
-{
-  std::vector<std::string> elems;
-  split(s, delim, elems);
-  return elems;
-}
 
 int main(int argc, char ** argv)
 {
   if (argc < 2 || argc > 3) {
-    fprintf(
-      stderr,
-      "usage: getID /dev/ttyACM? [quiet]\n"
-      "Outputs the device ID of a hokuyo at /dev/ttyACM? or IP address"
-      " (specified as 192.168.1.6:10940). Add a second argument for script friendly output.\n");
+    std::fprintf(stderr, "usage: getID /dev/ttyACM? [quiet] or getID IP:PORT [quiet]\n");
     return 1;
   }
-
-  bool verbose = (argc == 2);
-
-  int save_stdout = dup(STDOUT_FILENO);
-
-  if (!verbose) {  // Block urg's prints
-    int fds[2];
-    int res;
-    int so;
-
-    res = pipe(fds);
-    assert(res == 0);
-
-    so = fileno(stdout);
-    // close stdout handle and make the writable part of fds the new stdout.
-    res = dup2(fds[1], so);
-    assert(res != -1);
-  }
-
-  bool publish_intensity = false;
-  bool publish_multiecho = false;
-  int serial_baud = 115200;
-  int ip_port = 10940;
-  std::string ip_address = "";
-  std::string serial_port = "";
-
-  std::vector<std::string> ip_split = split(argv[1], ':');
-  if (ip_split.size() < 2) {  // Not an IP address
-    serial_port = argv[1];
-  } else if (ip_split.size() == 2) {  // IP address formatted as IP:PORT
-    ip_address = ip_split[0];
-    ip_port = atoi(ip_split[1].c_str());
-  } else {  // Invalid
-    if (verbose) {
-      printf("getID failed due to invalid specifier.\n");
+  const bool verbose = argc == 2;
+  const std::string endpoint = argv[1];
+  const auto colon = endpoint.find(':');
+  int port = 10940;
+  if (colon != std::string::npos) {
+    const auto parsed = std::from_chars(endpoint.data() + colon + 1,
+      endpoint.data() + endpoint.size(), port);
+    if (parsed.ec != std::errc() || parsed.ptr != endpoint.data() + endpoint.size() ||
+      port < 1 || port > 65535 || colon == 0)
+    {
+      std::fprintf(stderr, "Invalid IPv4:port endpoint\n");
       return 1;
     }
   }
-
-  std::shared_ptr<urg_node::URGCWrapper> urg_;
-
-  for (int retries = 10; retries; retries--) {
-    // Set up the urgwidget
+  for (int retry = 0; retry < 10; ++retry) {
     try {
-      if (ip_address != "") {
-        urg_node::EthernetConnection connection{ip_address, ip_port};
-        urg_.reset(
-          new urg_node::URGCWrapper(
-            connection,
-            publish_intensity, publish_multiecho));
+      bool intensity = false, multi = false;
+      std::unique_ptr<urg_node::URGCWrapper> device;
+      if (colon == std::string::npos) {
+        device = std::make_unique<urg_node::URGCWrapper>(
+          urg_node::SerialConnection{endpoint, 115200}, intensity, multi);
       } else {
-        urg_node::SerialConnection connection{serial_port, serial_baud};
-        urg_.reset(
-          new urg_node::URGCWrapper(
-            connection,
-            publish_intensity, publish_multiecho));
+        device = std::make_unique<urg_node::URGCWrapper>(
+          urg_node::EthernetConnection{endpoint.substr(0, colon), port}, intensity, multi);
       }
-      std::string device_id = urg_->getDeviceID();
-      if (verbose) {
-        if (ip_address != "") {
-          printf("Device at %s:%i has ID ", ip_address.c_str(), ip_port);
-        } else {
-          printf("Device at %s has ID ", serial_port.c_str());
-        }
-      }
-      // Print this in either mode
-      fflush(NULL);  // Clear whatever we aren't printing
-      dup2(save_stdout, STDOUT_FILENO);  // Restore std::out
-      printf("%s\n", device_id.c_str());
+      if (verbose) {std::printf("Device at %s has ID ", endpoint.c_str());}
+      std::printf("%s\n", device->getDeviceID().c_str());
       return 0;
-    } catch (std::runtime_error & e) {
-      printf("getID failed: %s\n", e.what());
+    } catch (const std::exception & error) {
+      if (verbose) {std::fprintf(stderr, "getID: %s\n", error.what());}
     }
-
-    rclcpp::sleep_for(std::chrono::seconds(1));
-  }
-
-  if (verbose) {
-    printf("getID failed for 10 seconds. Giving up.\n");
-    if (ip_address != "") {
-      printf("Device at %s:%i\n", ip_address.c_str(), ip_port);
-    } else {
-      printf("Device at %s\n", serial_port.c_str());
-    }
+    if (retry < 9) {std::this_thread::sleep_for(std::chrono::seconds(1));}
   }
   return 1;
 }

@@ -31,1028 +31,662 @@
  * Author: Chad Rockey, Mike O'Driscoll
  */
 
-#include <urg_node/urg_c_wrapper.hpp>
+#include "urg_node/urg_c_wrapper.hpp"
 
-#include <chrono>
-#include <cinttypes>
+#include <algorithm>
+#include <cerrno>
+#include <charconv>
+#include <cmath>
 #include <limits>
-#include <memory>
-#include <string>
+#include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "boost/crc.hpp"
+#include "urg_c/urg_errno.h"
+#include "urg_c/urg_sensor.h"
+#include "urg_c/urg_utils.h"
 
 namespace urg_node
 {
+namespace
+{
+constexpr double pi = 3.14159265358979323846;
+
+uint16_t crc(const std::string & text)
+{
+  boost::crc_optimal<16, 0x1021, 0, 0, true, true> value;
+  value.process_bytes(text.data(), text.size());
+  return value.checksum();
+}
+
+bool hex(const std::string & text, size_t offset, size_t size, uint16_t & value)
+{
+  if (offset > text.size() || size > text.size() - offset) {return false;}
+  const auto parsed = std::from_chars(text.data() + offset, text.data() + offset + size, value, 16);
+  return parsed.ec == std::errc() && parsed.ptr == text.data() + offset + size;
+}
+
+rclcpp::Duration median(std::vector<int64_t> & samples)
+{
+  if (samples.empty()) {throw std::invalid_argument("Calibration requires samples");}
+  auto mid = samples.begin() + samples.size() / 2;
+  std::nth_element(samples.begin(), mid, samples.end());
+  return rclcpp::Duration::from_nanoseconds(*mid);
+}
+}  // namespace
+
+struct URGCWrapper::Device
+{
+  urg_t urg{};
+  std::vector<long> distance;  // NOLINT(runtime/int)
+  std::vector<unsigned short> intensity;  // NOLINT(runtime/int)
+  Device() {urg.connection.serial.fd = -1; urg.connection.tcpclient.sock_desc = -1;}
+  ~Device() {urg_abort(&urg);}
+};
 
 URGCWrapper::URGCWrapper(
-  const EthernetConnection & connection, bool & using_intensity,
-  bool & using_multiecho, const rclcpp::Logger & logger, bool debug_connection)
-: ip_address_(connection.ip_address),
-  ip_port_(connection.ip_port),
-  serial_port_(""),
-  serial_baud_(0),
-  use_intensity_(using_intensity),
-  use_multiecho_(using_multiecho),
-  system_latency_(std::chrono::seconds(0)),
-  user_latency_(std::chrono::seconds(0)),
-  logger_(logger),
-  debug_connection_(debug_connection)
+  const EthernetConnection & connection, bool & intensity, bool & multiecho,
+  const rclcpp::Logger & logger, bool debug, IOOptions options)
+: device_(std::make_unique<Device>()), ip_address_(connection.ip_address),
+  ip_port_(connection.ip_port), logger_(logger), debug_connection_(debug),
+  options_(std::move(options))
 {
-  (void) adj_alpha_;
-
-  long baudrate_or_port = (long)ip_port_;  // NOLINT
-  const char * device = ip_address_.c_str();
-
-  if (debug_connection_) {
-    RCLCPP_INFO(logger_, "URG debug: opening %s:%ld", device, baudrate_or_port);
-  }
-  const auto open_start = std::chrono::steady_clock::now();
-  int result = urg_open(&urg_, URG_ETHERNET, device, baudrate_or_port);
-  if (debug_connection_) {
-    RCLCPP_INFO(
-      logger_, "URG debug: open result=%d error=%s elapsed_ms=%.1f", result,
-      urg_error(&urg_), std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - open_start).count());
-  }
-  if (result < 0) {
-    std::stringstream ss;
-    ss << "Could not open network Hokuyo:\n";
-    ss << ip_address_ << ":" << ip_port_ << "\n";
-    ss << urg_error(&urg_);
-    throw std::runtime_error(ss.str());
-  }
-
-  initialize(using_intensity, using_multiecho);
+  open(intensity, multiecho);
 }
 
 URGCWrapper::URGCWrapper(
-  const SerialConnection & connection,
-  bool & using_intensity, bool & using_multiecho, const rclcpp::Logger & logger,
-  bool debug_connection)
-: ip_address_(""),
-  ip_port_(0),
-  serial_port_(connection.serial_port),
-  serial_baud_(connection.serial_baud),
-  use_intensity_(using_intensity),
-  use_multiecho_(using_multiecho),
-  system_latency_(std::chrono::seconds(0)),
-  user_latency_(std::chrono::seconds(0)),
-  logger_(logger),
-  debug_connection_(debug_connection)
+  const SerialConnection & connection, bool & intensity, bool & multiecho,
+  const rclcpp::Logger & logger, bool debug, IOOptions options)
+: device_(std::make_unique<Device>()), serial_port_(connection.serial_port),
+  serial_baud_(connection.serial_baud), logger_(logger), debug_connection_(debug),
+  options_(std::move(options))
 {
-  (void) adj_alpha_;
-
-  long baudrate_or_port = (long)serial_baud_;  // NOLINT
-  const char * device = serial_port_.c_str();
-
-  if (debug_connection_) {
-    RCLCPP_INFO(logger_, "URG debug: opening %s:%ld", device, baudrate_or_port);
-  }
-  const auto open_start = std::chrono::steady_clock::now();
-  int result = urg_open(&urg_, URG_SERIAL, device, baudrate_or_port);
-  if (debug_connection_) {
-    RCLCPP_INFO(
-      logger_, "URG debug: open result=%d error=%s elapsed_ms=%.1f", result,
-      urg_error(&urg_), std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - open_start).count());
-  }
-  if (result < 0) {
-    std::stringstream ss;
-    ss << "Could not open serial Hokuyo:\n";
-    ss << serial_port_ << " @ " << serial_baud_ << "\n";
-    ss << urg_error(&urg_);
-    stop();
-    urg_close(&urg_);
-    throw std::runtime_error(ss.str());
-  }
-
-  initialize(using_intensity, using_multiecho);
+  open(intensity, multiecho);
 }
 
-void URGCWrapper::initialize(bool & using_intensity, bool & using_multiecho)
+void URGCWrapper::open(bool intensity, bool multiecho)
 {
-  int urg_data_size = urg_max_data_size(&urg_);
-  // urg_max_data_size can return a negative, error code value.
-  // Resizing based on this value will fail.
-  if (urg_data_size < 0) {
-    // This error can be caused by a URG-04LX in SCIP 1.1 mode, so we try to set SCIP 2.0 mode.
-    if (setToSCIP2() && urg_max_data_size(&urg_) >= 0) {
-      // If setting SCIP 2.0 was successful, we set urg_data_size to the correct value.
-      urg_data_size = urg_max_data_size(&urg_);
-    } else {
-      urg_.last_errno = urg_data_size;
-      std::stringstream ss;
-      ss << "Could not initialize Hokuyo:\n";
-      ss << urg_error(&urg_);
-      stop();
-      urg_close(&urg_);
-      throw std::runtime_error(ss.str());
+  if (options_.read_timeout_ms < 1 || options_.connection_timeout_ms < 1) {
+    throw std::invalid_argument("I/O timeouts must be positive");
+  }
+  if (!options_.clock) {options_.clock = std::make_shared<rclcpp::Clock>(RCL_SYSTEM_TIME);}
+  urg_io_options_t io{options_.connection_timeout_ms, options_.read_timeout_ms,
+    [](void * context) -> int {
+      const auto * self = static_cast<URGCWrapper *>(context);
+      try {
+        return self->options_.cancelled && self->options_.cancelled();
+      } catch (...) {
+        return 1;
+      }
+    }, this};
+  const auto begin = std::chrono::steady_clock::now();
+  const bool ethernet = !ip_address_.empty();
+  const int result = urg_open_with_options(&device_->urg, ethernet ? URG_ETHERNET : URG_SERIAL,
+    ethernet ? ip_address_.c_str() : serial_port_.c_str(), ethernet ? ip_port_ : serial_baud_, &io);
+  const int socket_error = errno;
+  if (debug_connection_) {
+    RCLCPP_INFO(logger_, "open endpoint=%s:%d code=%d errno=%d elapsed_ms=%.1f",
+      ethernet ? ip_address_.c_str() : serial_port_.c_str(), ethernet ? ip_port_ : serial_baud_,
+      result, socket_error, std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - begin).count());
+  }
+  if (result < 0) {
+    ScanResult failure;
+    failure.operation = "open";
+    failure.error_code = result;
+    failure.transport_errno = socket_error;
+    failure.category = ErrorCategory::Connection;
+    failure.reconnect_required = true;
+    failure.description = "urg_open code=" + std::to_string(result) + " " +
+      urg_error(&device_->urg) + " errno=" + std::to_string(socket_error);
+    throw DeviceError(std::move(failure));
+  }
+  synchronized_ = true;
+  initialize(intensity, multiecho);
+}
+
+void URGCWrapper::fail(const std::string & operation, int code)
+{
+  ScanResult failure;
+  failure.operation = operation;
+  failure.error_code = code;
+  failure.transport_errno = device_->urg.connection.io.last_errno;
+  failure.sensor_status = device_->urg.last_status;
+  failure.category = code == URG_SEND_ERROR || code == URG_NOT_CONNECTED ?
+    ErrorCategory::Connection : ErrorCategory::Protocol;
+  failure.reconnect_required = true;
+  failure.description = operation + " failed code=" + std::to_string(code) + " " +
+    urg_error(&device_->urg);
+  throw DeviceError(std::move(failure));
+}
+
+void URGCWrapper::initialize(bool intensity, bool multiecho)
+{
+  auto & urg = device_->urg;
+  const int capacity = urg_max_data_size(&urg);
+  if (capacity < 2 || capacity > 10000) {throw std::runtime_error("Invalid sensor capacity");}
+  device_->distance.resize(static_cast<size_t>(capacity) * URG_MAX_ECHO);
+  device_->intensity.resize(device_->distance.size());
+  first_step_ = urg.first_data_index - urg.front_data_index;
+  last_step_ = urg.last_data_index - urg.front_data_index;
+  use_intensity_ = intensity;
+  use_multiecho_ = multiecho;
+  measurement_type_ = multiecho ? (intensity ? URG_MULTIECHO_INTENSITY : URG_MULTIECHO) :
+    (intensity ? URG_DISTANCE_INTENSITY : URG_DISTANCE);
+
+  auto query = [&urg](const char * value) {
+      const std::string result(value ? value : "receive error.");
+      if (result == "receive error." || result == "not connected.") {
+        ScanResult failure;
+        failure.error_code = urg.last_errno ? urg.last_errno : URG_INVALID_RESPONSE;
+        failure.operation = "metadata";
+        failure.transport_errno = urg.connection.io.last_errno;
+        failure.description = "Metadata query failed: " + std::string(urg_error(&urg));
+        failure.category = ErrorCategory::Protocol;
+        failure.reconnect_required = true;
+        throw DeviceError(std::move(failure));
+      }
+      return result;
+    };
+  vendor_ = query(urg_sensor_vendor(&urg));
+  product_ = query(urg_sensor_product_type(&urg));
+  firmware_ = query(urg_sensor_firmware_version(&urg));
+  firmware_date_ = query(urg_sensor_firmware_date(&urg));
+  protocol_ = query(urg_sensor_protocol_version(&urg));
+  id_ = query(urg_sensor_serial_id(&urg));
+  if (!refreshStatus()) {throw std::runtime_error("Initial status query failed");}
+  // Validate the requested combination. Communication errors never silently change modes.
+  if (intensity || multiecho) {
+    start();
+    const auto result = read();
+    if (!result.success) {
+      throw std::runtime_error("Requested measurement mode failed: " + result.description +
+              " code=" + std::to_string(result.error_code) + " SCIP=" + result.sensor_status);
     }
+    stop();
+    previous_sensor_stamp_ = -1;
+    first_header_steady_ns_ = sensor_elapsed_ns_ = 0;
   }
-  // Ocassionally urg_max_data_size returns a string pointer,
-  // make sure we don't allocate too much space,
-  // the current known max is 1440 steps
-  if (urg_data_size > 5000) {
-    urg_data_size = 5000;
-  }
-  data_.resize(urg_data_size * URG_MAX_ECHO);
-  intensity_.resize(urg_data_size * URG_MAX_ECHO);
+}
 
-  started_ = false;
-  frame_id_ = "";
-  first_step_ = 0;
-  last_step_ = 0;
-  cluster_ = 1;
-  skip_ = 0;
+URGCWrapper::~URGCWrapper() noexcept = default;
 
-  hardware_clock_ = 0.0;
-  last_hardware_time_stamp_ = 0;
-  hardware_clock_adj_ = 0.0;
-  adj_count_ = 0;
-
-  if (using_intensity) {
-    using_intensity = isIntensitySupported();
-  }
-
-  if (using_multiecho) {
-    using_multiecho = isMultiEchoSupported();
-  }
-
-  use_intensity_ = using_intensity;
-  use_multiecho_ = using_multiecho;
-
-  measurement_type_ = URG_DISTANCE;
-  if (use_intensity_ && use_multiecho_) {
-    measurement_type_ = URG_MULTIECHO_INTENSITY;
-  } else if (use_intensity_) {
-    measurement_type_ = URG_DISTANCE_INTENSITY;
-  } else if (use_multiecho_) {
-    measurement_type_ = URG_MULTIECHO;
-  }
+void URGCWrapper::close() noexcept
+{
+  urg_abort(&device_->urg);
+  started_ = synchronized_ = false;
 }
 
 void URGCWrapper::start()
 {
-  if (!started_) {
-    int result = urg_start_measurement(&urg_, measurement_type_, 0, skip_);
-    if (debug_connection_) {
-      RCLCPP_INFO(
-        logger_, "URG debug: start type=%d skip=%d result=%d error=%s",
-        static_cast<int>(measurement_type_), skip_, result, urg_error(&urg_));
-    }
-    received_scan_ = false;
-    if (result < 0) {
-      std::stringstream ss;
-      ss << "Could not start Hokuyo measurement:\n";
-      if (use_intensity_) {
-        ss << "With Intensity" << "\n";
-      }
-      if (use_multiecho_) {
-        ss << "With MultiEcho" << "\n";
-      }
-      ss << urg_error(&urg_);
-      throw std::runtime_error(ss.str());
-    }
+  if (started_) {return;}
+  if (!synchronized_) {throw std::runtime_error("Cannot start an unsynchronized connection");}
+  auto & urg = device_->urg;
+  const int result = urg_start_measurement(&urg,
+    static_cast<urg_measurement_type_t>(measurement_type_), URG_SCAN_INFINITY, skip_);
+  if (result < 0) {
+    synchronized_ = false;
+    fail("start", result);
   }
-  started_ = true;
+  started_ = true;  // Command sent, health is established only by read().
+  received_scan_ = false;
 }
 
 void URGCWrapper::stop()
 {
-  const int result = urg_stop_measurement(&urg_);
-  if (debug_connection_) {
-    RCLCPP_INFO(
-      logger_, "URG debug: stop result=%d error=%s started=%d received_scan=%d",
-      result, urg_error(&urg_), started_, received_scan_);
-  }
-  started_ = false;
-}
-
-URGCWrapper::~URGCWrapper()
-{
-  stop();
-  urg_close(&urg_);
-  if (debug_connection_) {
-    RCLCPP_INFO(logger_, "URG debug: connection closed");
+  if (!started_ && synchronized_) {return;}
+  if (!recover()) {
+    fail("stop", device_->urg.last_errno);
   }
 }
 
-bool URGCWrapper::grabScan(sensor_msgs::msg::LaserScan & msg)
+bool URGCWrapper::recover()
 {
-  msg.header.frame_id = frame_id_;
-  msg.angle_min = getAngleMin();
-  msg.angle_max = getAngleMax();
-  msg.angle_increment = getAngleIncrement();
-  msg.scan_time = getScanPeriod();
-  msg.time_increment = getTimeIncrement();
-  msg.range_min = getRangeMin();
-  msg.range_max = getRangeMax();
-
-  // Grab scan
-  int num_beams = 0;
-  long time_stamp = 0;  // NOLINT
-  unsigned long long system_time_stamp = 0;  // NOLINT
-
-  if (use_intensity_) {
-    num_beams = urg_get_distance_intensity(
-      &urg_, &data_[0], &intensity_[0], &time_stamp,
-      &system_time_stamp);
-  } else {
-    num_beams = urg_get_distance(&urg_, &data_[0], &time_stamp, &system_time_stamp);
-  }
-  if (num_beams <= 0) {
-    if (debug_connection_) {
-      RCLCPP_WARN(
-        logger_, "URG debug: scan result=%d error=%s type=%d received_scan=%d",
-        num_beams, urg_error(&urg_), static_cast<int>(measurement_type_), received_scan_);
-    }
+  auto & urg = device_->urg;
+  started_ = synchronized_ = false;
+  if (!urg.is_active) {return false;}
+  const int result = urg_recover_measurement(&urg);
+  const int transport_error = urg.connection.io.last_errno;
+  if (result < 0) {
+    // Preserve the scan's original last_result_. Recovery failure is logged independently.
+    RCLCPP_WARN(logger_, "QT recovery failed code=%d error=%s errno=%d", result,
+      urg_error(&urg), transport_error);
     return false;
   }
-  if (debug_connection_ && !received_scan_) {
-    RCLCPP_INFO(logger_, "URG debug: first scan received, beams=%d", num_beams);
-  }
-  received_scan_ = true;
-
-  // Fill scan
-  builtin_interfaces::msg::Time stampTime = rclcpp::Time(static_cast<int64_t>(system_time_stamp)) +
-    system_latency_ + user_latency_ + getAngularTimeOffset();
-  msg.header.stamp = stampTime;
-  msg.ranges.resize(num_beams);
-
-  if (use_intensity_) {
-    msg.intensities.resize(num_beams);
-  }
-
-  for (int i = 0; i < num_beams; i++) {
-    if (data_[(i) + 0] != 0) {
-      msg.ranges[i] = static_cast<float>(data_[i]) / 1000.0;
-      if (use_intensity_) {
-        msg.intensities[i] = intensity_[i];
-      }
-    } else {
-      msg.ranges[i] = std::numeric_limits<float>::quiet_NaN();
-      continue;
-    }
-  }
+  synchronized_ = true;
   return true;
 }
 
-bool URGCWrapper::grabScan(sensor_msgs::msg::MultiEchoLaserScan & msg)
+bool URGCWrapper::isStarted() const {return started_;}
+
+ScanResult URGCWrapper::read()
 {
-  msg.header.frame_id = frame_id_;
-  msg.angle_min = getAngleMin();
-  msg.angle_max = getAngleMax();
-  msg.angle_increment = getAngleIncrement();
-  msg.scan_time = getScanPeriod();
-  msg.time_increment = getTimeIncrement();
-  msg.range_min = getRangeMin();
-  msg.range_max = getRangeMax();
-
-  // Grab scan
-  int num_beams = 0;
-  long time_stamp = 0;  // NOLINT
-  unsigned long long system_time_stamp;  // NOLINT
-
-  if (use_intensity_) {
-    num_beams = urg_get_multiecho_intensity(
-      &urg_, &data_[0], &intensity_[0], &time_stamp,
-      &system_time_stamp);
-  } else {
-    num_beams = urg_get_multiecho(&urg_, &data_[0], &time_stamp, &system_time_stamp);
-  }
-  if (num_beams <= 0) {
-    if (debug_connection_) {
-      RCLCPP_WARN(
-        logger_, "URG debug: scan result=%d error=%s type=%d received_scan=%d",
-        num_beams, urg_error(&urg_), static_cast<int>(measurement_type_), received_scan_);
-    }
-    return false;
-  }
-  if (debug_connection_ && !received_scan_) {
-    RCLCPP_INFO(logger_, "URG debug: first scan received, beams=%d", num_beams);
-  }
-  received_scan_ = true;
-
-  // Fill scan
-  // (uses vector.reserve wherever possible to avoid initalization and unecessary memory expansion)
-  builtin_interfaces::msg::Time stampTime = rclcpp::Time(system_time_stamp) + system_latency_ +
-    user_latency_ + getAngularTimeOffset();
-  msg.header.stamp = stampTime;
-
-  msg.ranges.reserve(num_beams);
-  if (use_intensity_) {
-    msg.intensities.reserve(num_beams);
-  }
-
-  for (int i = 0u; i < num_beams; i++) {
-    sensor_msgs::msg::LaserEcho range_echo;
-    range_echo.echoes.reserve(URG_MAX_ECHO);
-    sensor_msgs::msg::LaserEcho intensity_echo;
-    if (use_intensity_) {
-      intensity_echo.echoes.reserve(URG_MAX_ECHO);
-    }
-    for (size_t j = 0; j < URG_MAX_ECHO; j++) {
-      if (data_[(URG_MAX_ECHO * i) + j] != 0) {
-        range_echo.echoes.push_back(static_cast<float>(data_[(URG_MAX_ECHO * i) + j]) / 1000.0f);
-        if (use_intensity_) {
-          intensity_echo.echoes.push_back(intensity_[(URG_MAX_ECHO * i) + j]);
-        }
-      } else {
-        break;
-      }
-    }
-    msg.ranges.push_back(range_echo);
-    if (use_intensity_) {
-      msg.intensities.push_back(intensity_echo);
-    }
-  }
-
-  return true;
-}
-
-bool URGCWrapper::getAR00Status(URGStatus & status)
-{
-  // Construct and write AR00 command.
-  std::string str_cmd;
-  str_cmd += 0x02;  // STX
-  str_cmd.append("000EAR00A012");  // AR00 cmd with length and checksum.
-  str_cmd += 0x03;  // ETX
-
-  // Get the response
-  std::string response = sendCommand(str_cmd);
-
-  if (response.empty()) {
-    RCLCPP_WARN(logger_, "Received empty response from AR00 command");
-    return false;
-  }
-
-  RCLCPP_DEBUG(logger_, "Full response: %s", response.c_str());
-
-  // Strip STX and ETX before calculating the CRC.
-  response.erase(0, 1);
-  response.erase(response.size() - 1, 1);
-
-  // Get the CRC, it's the last 4 chars.
-  std::stringstream ss;
-  ss << response.substr(response.size() - 4, 4);
-  uint16_t crc;
-  ss >> std::hex >> crc;
-
-  // Remove the CRC from the check.
-  std::string msg = response.substr(0, response.size() - 4);
-  // Check the checksum.
-  uint16_t checksum_result = checkCRC(msg.data(), msg.size());
-
-  if (checksum_result != crc) {
-    RCLCPP_WARN(logger_, "Received bad frame, incorrect checksum");
-    return false;
-  }
-
-  // Debug output reponse up to scan data.
-  RCLCPP_DEBUG(logger_, "Response: %s", response.substr(0, 41).c_str());
-  // Decode the result if crc checks out.
-  // Grab the status
-  ss.clear();
-  RCLCPP_DEBUG(logger_, "Status: %s", response.substr(8, 2).c_str());
-  ss << response.substr(8, 2);  // Status is 8th position 2 chars.
-  ss >> std::hex >> status.status;
-
-  if (status.status != 0) {
-    RCLCPP_WARN(logger_, "Received bad status");
-    return false;
-  }
-
-  // Grab the operating mode
-  ss.clear();
-  RCLCPP_DEBUG(logger_, "Operating mode: %s", response.substr(10, 1).c_str());
-  ss << response.substr(10, 1);
-  ss >> std::hex >> status.operating_mode;
-
-  // Grab the area number
-  ss.clear();
-  ss << response.substr(11, 2);
-  RCLCPP_DEBUG(logger_, "Area Number: %s", response.substr(11, 2).c_str());
-  ss >> std::hex >> status.area_number;
-  // Per documentation add 1 to offset area number
-  status.area_number++;
-
-  // Grab the Error Status
-  ss.clear();
-  ss << response.substr(13, 1);
-  RCLCPP_DEBUG(logger_, "Error status: %s", response.substr(13, 1).c_str());
-  ss >> std::hex >> status.error_status;
-
-
-  // Grab the error code
-  ss.clear();
-  ss << response.substr(14, 2);
-  RCLCPP_DEBUG(logger_, "Error code: %s", response.substr(14, 2).c_str());
-  ss >> std::hex >> status.error_code;
-  // Offset by 0x40 is non-zero as per documentation
-  if (status.error_code != 0) {
-    status.error_code += 0x40;
-  }
-
-  // Get the lockout status
-  ss.clear();
-  ss << response.substr(16, 1);
-  RCLCPP_DEBUG(logger_, "Lockout: %s", response.substr(16, 1).c_str());
-  ss >> std::hex >> status.lockout_status;
-
-  return true;
-}
-
-bool URGCWrapper::getDL00Status(UrgDetectionReport & report)
-{
-  // Construct and write DL00 command.
-  std::string str_cmd;
-  str_cmd += 0x02;  // STX
-  str_cmd.append("000EDL005BCB");  // DL00 cmd with length and checksum.
-  str_cmd += 0x03;  // ETX
-
-  // Get the response
-  std::string response = sendCommand(str_cmd);
-
-  if (response.empty()) {
-    RCLCPP_WARN(logger_, "Received empty response from DL00 command");
-    return false;
-  }
-
-  RCLCPP_DEBUG(logger_, "Full response: %s", response.c_str());
-
-  // Strip STX and ETX before calculating the CRC.
-  response.erase(0, 1);
-  response.erase(response.size() - 1, 1);
-
-  // Get the CRC, it's the last 4 chars.
-  std::stringstream ss;
-  ss << response.substr(response.size() - 4, 4);
-  uint16_t crc;
-  ss >> std::hex >> crc;
-
-  // Remove the CRC from the check.
-  std::string msg = response.substr(0, response.size() - 4);
-  // Check the checksum.
-  uint16_t checksum_result = checkCRC(msg.data(), msg.size());
-
-  if (checksum_result != crc) {
-    RCLCPP_WARN(logger_, "Received bad frame, incorrect checksum");
-    return false;
-  }
-
-  // Decode the result if crc checks out.
-  // Grab the status
-  uint16_t status = 0;
-  ss.clear();
-  RCLCPP_DEBUG(logger_, "Status: %s", response.substr(8, 2).c_str());
-  ss << response.substr(8, 2);  // Status is 8th position 2 chars.
-  ss >> std::hex >> status;
-
-  if (status != 0) {
-    RCLCPP_WARN(logger_, "Received bad status");
-    return false;
-  }
-
-  std::vector<UrgDetectionReport> reports;
-  msg = msg.substr(10);  // remove the header.
-  // Process the message, there are 29 reports.
-  // The 30th report is a circular buff marker of area with 0xFF
-  // denoting the "last" report being the previous one.
-  for (int i = 0; i < 30; i++) {
-    uint16_t area = 0;
-    uint16_t distance = 0;
-    uint16_t step = 0;
-    ss.clear();
-
-    // Each msg is 64 chars long, offset which
-    // report is being read in.
-    uint16_t offset_pos = i * 64;
-    ss << msg.substr(offset_pos, 2);  // Area is 2 chars long
-    ss >> std::hex >> area;
-
-
-    ss.clear();
-    ss << msg.substr(offset_pos + 4, 4);  // Distance is offset 4 from beginning, 4 chars long.
-    ss >> std::hex >> distance;
-
-    ss.clear();
-    ss << msg.substr(offset_pos + 8, 4);  // "Step" is offset 8 from beginning 4 chars long.
-    ss >> std::hex >> step;
-    RCLCPP_DEBUG(logger_, "%d Area: %d Distance: %d Step: %d", i, area, distance, step);
-
-    UrgDetectionReport r;
-    r.area = area;
-    r.distance = distance;
-    // From read value to angle of report is a value/8.
-    r.angle = static_cast<float>(step) / 8.0;
-
-    reports.push_back(r);
-  }
-
-  for (auto iter = reports.begin(); iter != reports.end(); ++iter) {
-    // Check if value retrieved for area is FF.
-    // if it is this is the last element lasers circular buffer.
-    if (iter->area == 0xFF) {
-      // Try and read the previous item.
-      // if it's the beginning, then all reports
-      // are empty.
-      if (iter - 1 == reports.begin()) {
-        RCLCPP_DEBUG(logger_, "All reports are empty, no detections available.");
-        report.status = status;
-        return false;
-      }
-      if (iter - 1 != reports.begin()) {
-        report = *(iter - 1);
-        report.area += 1;  // Final area is offset by 1.
-        report.status = status;
-        break;
-      }
-    }
-  }
-
-  return true;
-}
-
-bool URGCWrapper::setToSCIP2()
-{
-  if (urg_.connection.type == URG_ETHERNET) {
-    return false;
-  }
-
-  char buffer[sizeof("SCIP2.0\n")];
-  int n;
-
-  do {
-    n = serial_readline(&(urg_.connection.serial), buffer, sizeof(buffer), 1000);
-  } while (n >= 0);
-
-  serial_write(&(urg_.connection.serial), "SCIP2.0\n", sizeof(buffer));
-  n = serial_readline(&(urg_.connection.serial), buffer, sizeof(buffer), 1000);
-
-  // Check if switching was successful.
-  if (n > 0 && strcmp(buffer, "SCIP2.0") == 0 &&
-    urg_open(&urg_, URG_SERIAL, serial_port_.c_str(), (long)serial_baud_) >= 0)  // NOLINT
-  {
-    RCLCPP_DEBUG(logger_, "Set sensor to SCIP 2.0.");
-    return true;
-  }
-  return false;
-}
-
-uint16_t URGCWrapper::checkCRC(const char * bytes, const uint32_t size)
-{
-  boost::crc_optimal<16, 0x1021, 0, 0, true, true> crc_kermit_type;
-  crc_kermit_type.process_bytes(bytes, size);
-  return crc_kermit_type.checksum();
-}
-
-std::string URGCWrapper::sendCommand(std::string cmd)
-{
-  std::string result;
-  bool restart = false;
-
-  if (isStarted()) {
-    restart = true;
-    // Scan must stop before sending a command
-    stop();
-  }
-
-  // Get the socket reference and send
-  int sock = urg_.connection.tcpclient.sock_desc;
-  write(sock, cmd.c_str(), cmd.size());
-
-  // All serial command structures start with STX + LEN as
-  // the first 5 bytes, read those in.
-  ssize_t total_read_len = 0;
-  ssize_t read_len = 0;
-  // Read in the header, make sure we get all 5 bytes expcted
-  char recvb[5] = {0};
-  ssize_t expected_read = 5;
-  while (total_read_len < expected_read) {
-    read_len = read(sock, recvb + total_read_len, expected_read - total_read_len);  // READ STX
-    total_read_len += read_len;
-    if (read_len <= 0) {
-      RCLCPP_ERROR(logger_, "Read socket failed: %s", strerror(errno));
-      result.clear();
-      return result;
-    }
-  }
-
-  std::string recv_header(recvb, read_len);
-  // Convert the read len from hex chars to int.
-  std::stringstream ss;
-  ss << recv_header.substr(1, 4);
-  ss >> std::hex >> expected_read;
-  RCLCPP_DEBUG(logger_, "Read len: %lu bytes", expected_read);
-
-  // Already read len of 5, take that out.
-  uint32_t arr_size = expected_read - 5;
-  // Bounds check the size, we really shouldn't exceed 8703 bytes
-  // based on the currently known messages on the hokuyo documentations
-  if (arr_size > 10000) {
-    RCLCPP_ERROR(
-      logger_, "Buffer creation bounds exceeded, shouldn't allocate: %" PRIu32 " bytes",
-      arr_size);
-    result.clear();
+  auto & urg = device_->urg;
+  if (!started_) {
+    ScanResult result;
+    result.operation = "scan";
+    result.error_code = URG_INVALID_PARAMETER;
+    result.description = "Measurement not started";
+    result.category = ErrorCategory::Configuration;
+    result.measurement = MeasurementState::Stopped;
+    result.connection_usable = urg.is_active;
+    result.protocol_synchronized = synchronized_;
+    result.recovery_required = !synchronized_;
+    result.reconnect_required = !urg.is_active;
+    last_result_ = result;
     return result;
   }
-
-  RCLCPP_DEBUG(logger_, "Creating buffer read of arr_Size: %" PRIu32 " bytes", arr_size);
-  // Create buffer space for read.
-  auto data = std::make_unique<char[]>(arr_size);
-
-  // Read the remaining command
-  total_read_len = 0;
-  read_len = 0;
-  expected_read = arr_size;
-
-  RCLCPP_DEBUG(logger_, "Expected body size: %lu bytes", expected_read);
-  while (total_read_len < expected_read) {
-    read_len = read(sock, data.get() + total_read_len, expected_read - total_read_len);
-    total_read_len += read_len;
-    RCLCPP_DEBUG(logger_, "Read in after header: %lu bytes", read_len);
-    if (read_len <= 0) {
-      RCLCPP_DEBUG(logger_, "Read socket failed: %s", strerror(errno));
-      result.clear();
-      return result;
+  const auto start = std::chrono::steady_clock::now();
+  const int64_t begin_ns = urg_monotonic_ns();
+  const auto ros_begin = options_.clock->now();
+  long timestamp = 0;  // NOLINT(runtime/int)
+  unsigned long long host_timestamp = 0;  // NOLINT(runtime/int)
+  int beams = URG_NOT_CONNECTED;
+  if (started_) {
+    switch (measurement_type_) {
+      case URG_DISTANCE:
+        beams = urg_get_distance(&urg, device_->distance.data(), &timestamp, &host_timestamp);
+        break;
+      case URG_DISTANCE_INTENSITY:
+        beams = urg_get_distance_intensity(&urg, device_->distance.data(),
+          device_->intensity.data(),
+          &timestamp, &host_timestamp); break;
+      case URG_MULTIECHO:
+        beams = urg_get_multiecho(&urg, device_->distance.data(), &timestamp, &host_timestamp);
+        break;
+      case URG_MULTIECHO_INTENSITY:
+        beams = urg_get_multiecho_intensity(&urg, device_->distance.data(),
+          device_->intensity.data(),
+          &timestamp, &host_timestamp); break;
+      default: beams = URG_INVALID_PARAMETER;
     }
   }
-
-  // Combine the read portions to return for processing.
-  result += recv_header;
-  result += std::string(data.get(), expected_read);
-
-  // Resume scan after sending.
-  if (restart) {
-    start();
+  // No URG calls before capturing the original error and transport state.
+  ScanResult result;
+  result.operation = "scan";
+  result.error_code = beams < 0 ? beams : 0;
+  result.transport_errno = urg.connection.io.last_errno;
+  result.description = beams < 0 ? urg_error(&urg) : "measurement stopped";
+  result.sensor_status = urg.last_status;
+  result.beams = beams > 0 ? beams : 0;
+  result.duration = std::chrono::steady_clock::now() - start;
+  const int expected = (last_step_ - first_step_) / cluster_ + 1;
+  const auto delta = (timestamp - previous_sensor_stamp_ + (1L << 24)) % (1L << 24);
+  const bool invalid_timestamp = previous_sensor_stamp_ >= 0 && (delta == 0 || delta >= (1L << 23));
+  const bool delayed = first_header_steady_ns_ != 0 &&
+    urg.timestamp_steady_ns - first_header_steady_ns_ - sensor_elapsed_ns_ - delta * 1000000LL >
+    static_cast<int64_t>(options_.read_timeout_ms) * 1000000LL;
+  if (beams > 0 && (beams != expected || static_cast<size_t>(beams) *
+    (use_multiecho_ ? URG_MAX_ECHO : 1) > device_->distance.size()))
+  {
+    result.error_code = URG_INVALID_RESPONSE;
+    result.description = "Invalid beam count";
+  } else if (beams > 0 && invalid_timestamp) {
+    result.error_code = URG_INVALID_RESPONSE;
+    result.description = "Repeated or backward sensor timestamp";
+  } else if (beams > 0 && delayed) {
+    result.error_code = URG_INVALID_RESPONSE;
+    result.description = "Sensor timestamp lag exceeds read timeout; rejecting delayed data";
+  } else if (beams > 0) {
+    if (first_header_steady_ns_ == 0) {first_header_steady_ns_ = urg.timestamp_steady_ns;} else {
+      sensor_elapsed_ns_ += delta * 1000000LL;
+    }
+    result.success = true;
+    result.description = "valid scan";
+    result.connection_usable = result.protocol_synchronized = true;
+    result.measurement = MeasurementState::Active;
+    synchronized_ = true;
+    scan_stamp_ns_ = (options_.clock->get_clock_type() == RCL_ROS_TIME &&
+      options_.clock->ros_time_is_active()) ? options_.clock->now().nanoseconds() :
+      ros_begin.nanoseconds() + (urg.timestamp_steady_ns - begin_ns);
+    previous_sensor_stamp_ = timestamp;
+    if (debug_connection_ && !received_scan_) {
+      RCLCPP_INFO(logger_, "First validated scan beams=%d sensor_ms=%ld read_ms=%.2f",
+        beams, timestamp, std::chrono::duration<double, std::milli>(result.duration).count());
+    }
+    received_scan_ = true;
   }
-
+  if (!result.success) {
+    switch (result.error_code) {
+      case URG_CHECKSUM_ERROR: result.category = ErrorCategory::Checksum; break;
+      case URG_NO_RESPONSE: result.category = result.transport_errno == ECANCELED ?
+          ErrorCategory::Internal : ErrorCategory::Timeout; break;
+      case URG_NOT_CONNECTED:
+      case URG_SEND_ERROR:
+      case URG_RECEIVE_ERROR: result.category = ErrorCategory::Connection; break;
+      case URG_INVALID_PARAMETER:
+      case URG_SCANNING_PARAMETER_ERROR: result.category = ErrorCategory::Configuration; break;
+      case URG_NOT_IMPLEMENTED: result.category = ErrorCategory::Unsupported; break;
+      case URG_SENSOR_ERROR: result.category = ErrorCategory::Sensor; break;
+      default: result.category = ErrorCategory::Protocol;
+    }
+    result.connection_usable = urg.is_active && result.category != ErrorCategory::Connection;
+    result.protocol_synchronized = beams == 0 ||
+      (result.category == ErrorCategory::Timeout && urg.connection.io.bytes_received == 0);
+    result.measurement = beams == 0 ? MeasurementState::Stopped : MeasurementState::Unknown;
+    result.reconnect_required = !result.connection_usable;
+    result.recovery_required = !result.protocol_synchronized || beams == 0;
+    synchronized_ = result.protocol_synchronized;
+    if (result.recovery_required || result.reconnect_required) {started_ = false;}
+  }
+  last_result_ = result;
   return result;
 }
 
-bool URGCWrapper::isStarted() const
+rclcpp::Time URGCWrapper::scanStamp() const
 {
-  return started_;
+  return rclcpp::Time(scan_stamp_ns_, options_.clock->get_clock_type()) +
+         system_latency_ + user_latency_ + getAngularTimeOffset();
 }
 
-double URGCWrapper::getRangeMin() const
+ScanResult URGCWrapper::acquireScan(sensor_msgs::msg::LaserScan & msg)
 {
-  long minr;  // NOLINT
-  long maxr;  // NOLINT
-  urg_distance_min_max(&urg_, &minr, &maxr);
-  return static_cast<double>(minr) / 1000.0;
-}
-
-double URGCWrapper::getRangeMax() const
-{
-  long minr;  // NOLINT
-  long maxr;  // NOLINT
-  urg_distance_min_max(&urg_, &minr, &maxr);
-  return static_cast<double>(maxr) / 1000.0;
-}
-
-double URGCWrapper::getAngleMin() const
-{
-  return urg_step2rad(&urg_, first_step_);
-}
-
-double URGCWrapper::getAngleMax() const
-{
-  return urg_step2rad(&urg_, last_step_);
-}
-
-double URGCWrapper::getAngleMinLimit() const
-{
-  int min_step;
-  int max_step;
-  urg_step_min_max(&urg_, &min_step, &max_step);
-  return urg_step2rad(&urg_, min_step);
-}
-
-double URGCWrapper::getAngleMaxLimit() const
-{
-  int min_step;
-  int max_step;
-  urg_step_min_max(&urg_, &min_step, &max_step);
-  return urg_step2rad(&urg_, max_step);
-}
-
-double URGCWrapper::getAngleIncrement() const
-{
-  double angle_min = getAngleMin();
-  double angle_max = getAngleMax();
-  return cluster_ * (angle_max - angle_min) / static_cast<double>(last_step_ - first_step_);
-}
-
-double URGCWrapper::getScanPeriod() const
-{
-  long scan_usec = urg_scan_usec(&urg_);  // NOLINT
-  return 1.e-6 * static_cast<double>(scan_usec);
-}
-
-double URGCWrapper::getTimeIncrement() const
-{
-  int min_step;
-  int max_step;
-  urg_step_min_max(&urg_, &min_step, &max_step);
-  double scan_period = getScanPeriod();
-  double circle_fraction = (getAngleMaxLimit() - getAngleMinLimit()) / (2.0 * 3.141592);
-  return cluster_ * circle_fraction * scan_period / static_cast<double>(max_step - min_step);
-}
-
-
-std::string URGCWrapper::getIPAddress() const
-{
-  return ip_address_;
-}
-
-int URGCWrapper::getIPPort() const
-{
-  return ip_port_;
-}
-
-std::string URGCWrapper::getSerialPort() const
-{
-  return serial_port_;
-}
-
-int URGCWrapper::getSerialBaud() const
-{
-  return serial_baud_;
-}
-
-std::string URGCWrapper::getVendorName()
-{
-  return std::string(urg_sensor_vendor(&urg_));
-}
-
-std::string URGCWrapper::getProductName()
-{
-  return std::string(urg_sensor_product_type(&urg_));
-}
-
-std::string URGCWrapper::getFirmwareVersion()
-{
-  return std::string(urg_sensor_firmware_version(&urg_));
-}
-
-std::string URGCWrapper::getFirmwareDate()
-{
-  return std::string(urg_sensor_firmware_date(&urg_));
-}
-
-std::string URGCWrapper::getProtocolVersion()
-{
-  return std::string(urg_sensor_protocol_version(&urg_));
-}
-
-std::string URGCWrapper::getDeviceID()
-{
-  return std::string(urg_sensor_serial_id(&urg_));
-}
-
-rclcpp::Duration URGCWrapper::getComputedLatency() const
-{
-  return system_latency_;
-}
-
-rclcpp::Duration URGCWrapper::getUserLatency() const
-{
-  return user_latency_;
-}
-
-std::string URGCWrapper::getSensorStatus()
-{
-  return std::string(urg_sensor_status(&urg_));
-}
-
-std::string URGCWrapper::getSensorState()
-{
-  return std::string(urg_sensor_state(&urg_));
-}
-
-void URGCWrapper::setFrameId(const std::string & frame_id)
-{
-  frame_id_ = frame_id;
-}
-
-void URGCWrapper::setUserLatency(const double latency)
-{
-  user_latency_ = rclcpp::Duration(std::chrono::duration<double>(latency));
-}
-
-// Must be called before urg_start
-bool URGCWrapper::setAngleLimitsAndCluster(double & angle_min, double & angle_max, int cluster)
-{
-  if (started_) {
-    return false;  // Must not be streaming
+  if (use_multiecho_) {throw std::logic_error("Single echo output for multi echo mode");}
+  auto result = read();
+  if (!result.success) {return result;}
+  msg.header.frame_id = frame_id_;
+  msg.header.stamp = scanStamp();
+  msg.angle_min = getAngleMin();
+  msg.angle_increment = getAngleIncrement();
+  msg.angle_max = msg.angle_min + (result.beams - 1) * msg.angle_increment;
+  msg.scan_time = getScanPeriod() * (skip_ + 1);
+  msg.time_increment = getTimeIncrement();
+  msg.range_min = getRangeMin();
+  msg.range_max = getRangeMax();
+  msg.ranges.resize(result.beams);
+  msg.intensities.resize(use_intensity_ ? result.beams : 0);
+  for (int i = 0; i < result.beams; ++i) {
+    msg.ranges[i] = device_->distance[i] ? static_cast<float>(device_->distance[i]) / 1000.0f :
+      std::numeric_limits<float>::quiet_NaN();
+    if (use_intensity_) {msg.intensities[i] = device_->distance[i] ? device_->intensity[i] : 0.0f;}
   }
+  return result;
+}
 
-  // Set step limits
-  first_step_ = urg_rad2step(&urg_, angle_min);
-  last_step_ = urg_rad2step(&urg_, angle_max);
-  cluster_ = cluster;
-
-  // Make sure step limits are not the same
-  if (first_step_ == last_step_) {
-    // Make sure we're not at a limit
-    int min_step;
-    int max_step;
-    urg_step_min_max(&urg_, &min_step, &max_step);
-    if (first_step_ == min_step) {  // At beginning of range
-      last_step_ = first_step_ + 1;
-    } else {  // At end of range (or all other cases)
-      first_step_ = last_step_ - 1;
+ScanResult URGCWrapper::acquireScan(sensor_msgs::msg::MultiEchoLaserScan & msg)
+{
+  if (!use_multiecho_) {throw std::logic_error("Multi echo output for single echo mode");}
+  auto result = read();
+  if (!result.success) {return result;}
+  msg.header.frame_id = frame_id_;
+  msg.header.stamp = scanStamp();
+  msg.angle_min = getAngleMin();
+  msg.angle_increment = getAngleIncrement();
+  msg.angle_max = msg.angle_min + (result.beams - 1) * msg.angle_increment;
+  msg.scan_time = getScanPeriod() * (skip_ + 1);
+  msg.time_increment = getTimeIncrement();
+  msg.range_min = getRangeMin();
+  msg.range_max = getRangeMax();
+  msg.ranges.resize(result.beams);
+  msg.intensities.resize(use_intensity_ ? result.beams : 0);
+  for (int i = 0; i < result.beams; ++i) {
+    auto & ranges = msg.ranges[i].echoes;
+    ranges.clear();
+    if (use_intensity_) {msg.intensities[i].echoes.clear();}
+    for (int j = 0; j < URG_MAX_ECHO; ++j) {
+      const auto index = static_cast<size_t>(URG_MAX_ECHO * i + j);
+      if (!device_->distance[index]) {break;}
+      ranges.push_back(static_cast<float>(device_->distance[index]) / 1000.0f);
+      if (use_intensity_) {msg.intensities[i].echoes.push_back(device_->intensity[index]);}
     }
   }
+  return result;
+}
 
-  // Make sure angle_max is greater than angle_min (should check this after end limits)
-  if (last_step_ < first_step_) {
-    double temp = first_step_;
-    first_step_ = last_step_;
-    last_step_ = temp;
-  }
+double URGCWrapper::getRangeMin() const {return device_->urg.min_distance / 1000.0;}
+double URGCWrapper::getRangeMax() const {return device_->urg.max_distance / 1000.0;}
+double URGCWrapper::getAngleMin() const {return urg_step2rad(&device_->urg, first_step_);}
+double URGCWrapper::getAngleMax() const
+{
+  return getAngleMin() + ((last_step_ - first_step_) / cluster_) * getAngleIncrement();
+}
+double URGCWrapper::getAngleMinLimit() const
+{
+  return urg_step2rad(&device_->urg, device_->urg.first_data_index - device_->urg.front_data_index);
+}
+double URGCWrapper::getAngleMaxLimit() const
+{
+  return urg_step2rad(&device_->urg, device_->urg.last_data_index - device_->urg.front_data_index);
+}
+double URGCWrapper::getAngleIncrement() const
+{
+  return cluster_ * 2.0 * pi / device_->urg.area_resolution;
+}
+double URGCWrapper::getScanPeriod() const {return device_->urg.scan_usec * 1e-6;}
+double URGCWrapper::getTimeIncrement() const
+{
+  return cluster_ * getScanPeriod() / device_->urg.area_resolution;
+}
+std::string URGCWrapper::getVendorName() {return vendor_;}
+std::string URGCWrapper::getProductName() {return product_;}
+std::string URGCWrapper::getFirmwareVersion() {return firmware_;}
+std::string URGCWrapper::getFirmwareDate() {return firmware_date_;}
+std::string URGCWrapper::getProtocolVersion() {return protocol_;}
+std::string URGCWrapper::getDeviceID() {return id_;}
+std::string URGCWrapper::getSensorStatus() {return status_;}
+std::string URGCWrapper::getSensorState() {return state_;}
 
-  angle_min = urg_step2rad(&urg_, first_step_);
-  angle_max = urg_step2rad(&urg_, last_step_);
-  int result = urg_set_scanning_parameter(&urg_, first_step_, last_step_, cluster);
-  if (result < 0) {
+bool URGCWrapper::refreshStatus()
+{
+  if (started_ || !synchronized_) {return false;}
+  const char * status = urg_sensor_status(&device_->urg);
+  if (!status || std::string(status) == "receive error." ||
+    std::string(status) == "not connected.")
+  {
+    synchronized_ = false;
     return false;
   }
+  status_ = status;
+  const char * state = urg_sensor_state(&device_->urg);
+  if (!state || std::string(state) == "receive error.") {synchronized_ = false; return false;}
+  state_ = state;
+  return true;
+}
+
+void URGCWrapper::setUserLatency(double latency)
+{
+  if (!std::isfinite(latency) || std::abs(latency) > 60) {
+    throw std::invalid_argument("default_user_latency must be finite and within +/-60 seconds");
+  }
+  user_latency_ = rclcpp::Duration::from_seconds(latency);
+}
+
+bool URGCWrapper::setAngleLimitsAndCluster(double & minimum, double & maximum, int cluster)
+{
+  if (started_ || !synchronized_ || !std::isfinite(minimum) || !std::isfinite(maximum) ||
+    minimum >= maximum || cluster < 0 || cluster > 99) {return false;}
+  const int effective_cluster = cluster == 0 ? 1 : cluster;
+  auto & urg = device_->urg;
+  const double lower = std::clamp(minimum, getAngleMinLimit(), getAngleMaxLimit());
+  const double upper = std::clamp(maximum, getAngleMinLimit(), getAngleMaxLimit());
+  const int first = urg_rad2step(&urg, lower);
+  const int last = urg_rad2step(&urg, upper);
+  if (first >= last || (last - first) / effective_cluster < 1 ||
+    urg_set_scanning_parameter(&urg, first, last, cluster) < 0) {return false;}
+  first_step_ = first;
+  last_step_ = last;
+  cluster_ = effective_cluster;
+  minimum = getAngleMin();
+  maximum = getAngleMax();
   return true;
 }
 
 void URGCWrapper::setSkip(int skip)
 {
+  if (started_ || skip < 0 || skip > 9) {
+    throw std::invalid_argument("Invalid skip or active measurement");
+  }
   skip_ = skip;
-}
-
-bool URGCWrapper::isIntensitySupported()
-{
-  if (started_) {
-    return false;  // Must not be streaming
-  }
-
-  urg_start_measurement(&urg_, URG_DISTANCE_INTENSITY, 0, 0);
-  int ret = urg_get_distance_intensity(&urg_, &data_[0], &intensity_[0], NULL, NULL);
-  if (ret <= 0) {
-    return false;  // Failed to start measurement with intensity: must not support it
-  }
-  urg_stop_measurement(&urg_);
-  return true;
-}
-
-bool URGCWrapper::isMultiEchoSupported()
-{
-  if (started_) {
-    return false;  // Must not be streaming
-  }
-
-  urg_start_measurement(&urg_, URG_MULTIECHO, 0, 0);
-  int ret = urg_get_multiecho(&urg_, &data_[0], NULL, NULL);
-  if (ret <= 0) {
-    return false;  // Failed to start measurement with multiecho: must not support it
-  }
-  urg_stop_measurement(&urg_);
-  return true;
 }
 
 rclcpp::Duration URGCWrapper::getAngularTimeOffset() const
 {
-  // Adjust value for Hokuyo's timestamps
-  // Hokuyo's timestamps start from the rear center of the device (at Pi according to ROS standards)
-  double circle_fraction = 0.0;
-  if (first_step_ == 0 && last_step_ == 0) {
-    circle_fraction = (getAngleMinLimit() + 3.141592) / (2.0 * 3.141592);
-  } else {
-    circle_fraction = (getAngleMin() + 3.141592) / (2.0 * 3.141592);
-  }
-  return rclcpp::Duration(std::chrono::duration<double>(circle_fraction * getScanPeriod()));
+  return rclcpp::Duration::from_seconds((getAngleMin() + pi) / (2.0 * pi) * getScanPeriod());
 }
 
-rclcpp::Duration URGCWrapper::computeLatency(size_t num_measurements)
+std::string URGCWrapper::sendCommand(const std::string & command)
 {
-  system_latency_ = rclcpp::Duration(std::chrono::seconds(0));
-
-  rclcpp::Duration start_offset = getNativeClockOffset(1);
-  rclcpp::Duration previous_offset(std::chrono::seconds(0));
-
-  std::vector<rclcpp::Duration> time_offsets;
-  for (size_t i = 0; i < num_measurements; i++) {
-    rclcpp::Duration scan_offset = getTimeStampOffset(1);
-    rclcpp::Duration post_offset = getNativeClockOffset(1);
-    rclcpp::Duration adjusted_scan_offset = scan_offset - start_offset;
-    rclcpp::Duration adjusted_post_offset = post_offset - start_offset;
-    rclcpp::Duration average_offset(
-      std::chrono::duration<double>(
-        adjusted_post_offset.nanoseconds() / 2.0 +
-        previous_offset.nanoseconds() / 2.0));
-
-    time_offsets.push_back(adjusted_scan_offset - average_offset);
-
-    previous_offset = adjusted_post_offset;
-  }
-
-  // Get median value
-  // Sort vector using nth_element (partially sorts up to the median index)
-  std::nth_element(
-    time_offsets.begin(),
-    time_offsets.begin() + time_offsets.size() / 2, time_offsets.end());
-  system_latency_ = time_offsets[time_offsets.size() / 2];
-  // Angular time offset makes the output comparable to that of hokuyo_node
-  return system_latency_ + getAngularTimeOffset();
+  if (started_ || !synchronized_) {return {};}
+  auto & connection = device_->urg.connection;
+  urg_io_begin(&connection.io, options_.read_timeout_ms);
+  synchronized_ = false;
+  if (connection_write(&connection, command.data(), static_cast<int>(command.size())) !=
+    static_cast<int>(command.size())) {return {};}
+  auto read_exact = [&connection](char * buffer, size_t count) {
+      size_t used = 0;
+      while (used < count) {
+        const int n = connection_read(&connection, buffer + used, static_cast<int>(count - used),
+          0);
+        if (n <= 0) {return false;}
+        used += static_cast<size_t>(n);
+      }
+      return true;
+    };
+  std::string result(5, '\0');
+  uint16_t size = 0;
+  if (!read_exact(result.data(), result.size()) || result[0] != '\x02' ||
+    !hex(result, 1, 4, size) || size < 16 || size > 10000) {return {};}
+  result.resize(size);
+  if (!read_exact(result.data() + 5, size - 5) || result.back() != '\x03') {return {};}
+  // Frame checksum and command matching must also pass before issuing more commands.
+  std::string body;
+  if (!validateStatusFrame(result, command.substr(5, 4), 10, body)) {return {};}
+  synchronized_ = true;
+  return result;
 }
 
-rclcpp::Duration URGCWrapper::getNativeClockOffset(size_t num_measurements)
+bool URGCWrapper::validateStatusFrame(
+  const std::string & response, const std::string & command,
+  size_t minimum, std::string & body) const
 {
-  if (started_) {
-    std::stringstream ss;
-    ss << "Cannot get native clock offset while started.";
-    throw std::runtime_error(ss.str());
+  if (response.size() < minimum + 6 || response.front() != '\x02' || response.back() != '\x03') {
+    return false;
   }
-
-  if (urg_start_time_stamp_mode(&urg_) < 0) {
-    std::stringstream ss;
-    ss << "Cannot start time stamp mode.";
-    throw std::runtime_error(ss.str());
-  }
-
-  std::vector<rclcpp::Duration> time_offsets;
-  for (size_t i = 0; i < num_measurements; i++) {
-    rclcpp::Time request_time(std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count());
-    double urg_ts = urg_time_stamp(&urg_);
-    rclcpp::Time laser_time(1e6 * urg_ts);
-    rclcpp::Time response_time(std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count());
-    rclcpp::Time average_time(response_time.nanoseconds() / 2.0 + request_time.nanoseconds() / 2.0);
-    time_offsets.push_back(laser_time - average_time);
-  }
-
-  if (urg_stop_time_stamp_mode(&urg_) < 0) {
-    std::stringstream ss;
-    ss << "Cannot stop time stamp mode.";
-    throw std::runtime_error(ss.str());
-  }
-
-  // Return median value
-  // Sort vector using nth_element (partially sorts up to the median index)
-  std::nth_element(
-    time_offsets.begin(),
-    time_offsets.begin() + time_offsets.size() / 2, time_offsets.end());
-  return time_offsets[time_offsets.size() / 2];
+  uint16_t size = 0, expected_crc = 0;
+  if (!hex(response, 1, 4, size) || size != response.size() ||
+    !hex(response, response.size() - 5, 4, expected_crc)) {return false;}
+  body = response.substr(1, response.size() - 6);
+  return body.size() >= minimum && body.compare(4, 4, command) == 0 && crc(body) == expected_crc;
 }
 
-rclcpp::Duration URGCWrapper::getTimeStampOffset(size_t num_measurements)
+bool URGCWrapper::getAR00Status(URGStatus & status)
 {
-  if (started_) {
-    std::stringstream ss;
-    ss << "Cannot get time stamp offset while started.";
-    throw std::runtime_error(ss.str());
-  }
+  const auto response = sendCommand("\x02" "000EAR00A012" "\x03");
+  std::string body;
+  if (!validateStatusFrame(response, "AR00", 17, body)) {return false;}
+  URGStatus value;
+  uint16_t error = 0, lockout = 0;
+  if (!hex(body, 8, 2, value.status) || value.status != 0 ||
+    !hex(body, 10, 1, value.operating_mode) || !hex(body, 11, 2, value.area_number) ||
+    !hex(body, 13, 1, error) || error > 1 || !hex(body, 14, 2, value.error_code) ||
+    !hex(body, 16, 1, lockout) || lockout > 1) {synchronized_ = false; return false;}
+  ++value.area_number;
+  if (value.error_code) {value.error_code += 0x40;}
+  value.error_status = error != 0;
+  value.lockout_status = lockout != 0;
+  status = value;
+  return true;
+}
 
+bool URGCWrapper::getDL00Status(UrgDetectionReport & report)
+{
+  const auto response = sendCommand("\x02" "000EDL005BCB" "\x03");
+  std::string body;
+  if (!validateStatusFrame(response, "DL00", 10 + 30 * 64, body)) {return false;}
+  uint16_t status = 0;
+  if (!hex(body, 8, 2, status) || status) {return false;}
+  UrgDetectionReport previous;
+  for (size_t i = 0; i < 30; ++i) {
+    const size_t offset = 10 + i * 64;
+    uint16_t area = 0, distance = 0, step = 0;
+    if (!hex(body, offset, 2, area) || !hex(body, offset + 4, 4, distance) ||
+      !hex(body, offset + 8, 4, step)) {synchronized_ = false; return false;}
+    if (area == 0xff) {
+      if (i == 0) {return false;}  // Empty report, no iterator arithmetic.
+      report = previous;
+      ++report.area;
+      return true;
+    }
+    previous.status = status;
+    previous.area = area;
+    previous.distance = distance;
+    previous.angle = static_cast<float>(step) / 8.0f;
+  }
+  return false;  // Missing circular-buffer marker.
+}
+
+rclcpp::Duration URGCWrapper::getNativeClockOffset(size_t count)
+{
+  if (started_ || !synchronized_ || count == 0) {
+    throw std::runtime_error("Invalid calibration state");
+  }
+  auto & urg = device_->urg;
+  if (urg_start_time_stamp_mode(&urg) < 0) {throw std::runtime_error("TM0 failed");}
+  try {
+    std::vector<int64_t> samples;
+    for (size_t i = 0; i < count; ++i) {
+      const auto request = std::chrono::system_clock::now().time_since_epoch();
+      const long timestamp = urg_time_stamp(&urg);  // NOLINT(runtime/int)
+      const auto response = std::chrono::system_clock::now().time_since_epoch();
+      if (timestamp < 0) {throw std::runtime_error("TM1 failed");}
+      const int64_t before = std::chrono::duration_cast<std::chrono::nanoseconds>(request).count();
+      const int64_t after = std::chrono::duration_cast<std::chrono::nanoseconds>(response).count();
+      samples.push_back(timestamp * 1000000LL - (before + (after - before) / 2));
+    }
+    if (urg_stop_time_stamp_mode(&urg) < 0) {throw std::runtime_error("TM2 failed");}
+    return median(samples);
+  } catch (...) {
+    close();  // No further commands on a failed calibration stream.
+    throw;
+  }
+}
+
+rclcpp::Duration URGCWrapper::getTimeStampOffset(size_t count)
+{
+  if (count == 0) {throw std::invalid_argument("Calibration requires samples");}
   start();
-
-  std::vector<rclcpp::Duration> time_offsets;
-  for (size_t i = 0; i < num_measurements; i++) {
-    long time_stamp;  // NOLINT
-    unsigned long long system_time_stamp;  // NOLINT
-    int ret = 0;
-
-    if (measurement_type_ == URG_DISTANCE) {
-      ret = urg_get_distance(&urg_, &data_[0], &time_stamp, &system_time_stamp);
-    } else if (measurement_type_ == URG_DISTANCE_INTENSITY) {
-      ret = urg_get_distance_intensity(
-        &urg_, &data_[0], &intensity_[0], &time_stamp,
-        &system_time_stamp);
-    } else if (measurement_type_ == URG_MULTIECHO) {
-      ret = urg_get_multiecho(&urg_, &data_[0], &time_stamp, &system_time_stamp);
-    } else if (measurement_type_ == URG_MULTIECHO_INTENSITY) {
-      ret = urg_get_multiecho_intensity(
-        &urg_, &data_[0], &intensity_[0], &time_stamp,
-        &system_time_stamp);
+  try {
+    std::vector<int64_t> samples;
+    for (size_t i = 0; i < count; ++i) {
+      const auto result = read();
+      if (!result.success) {
+        throw std::runtime_error("Calibration scan failed: " + result.description);
+      }
+      samples.push_back(previous_sensor_stamp_ * 1000000LL - scan_stamp_ns_);
     }
-
-    if (ret <= 0) {
-      std::stringstream ss;
-      ss << "Cannot get scan to measure time stamp offset.";
-      throw std::runtime_error(ss.str());
-    }
-
-    rclcpp::Time laser_timestamp(1e6 * time_stamp);
-    rclcpp::Time system_time(system_time_stamp);
-
-    time_offsets.push_back(laser_timestamp - system_time);
+    stop();
+    return median(samples);
+  } catch (...) {
+    close(); throw;
   }
+}
 
-  stop();
-
-  // Return median value
-  // Sort vector using nth_element (partially sorts up to the median index)
-  std::nth_element(
-    time_offsets.begin(),
-    time_offsets.begin() + time_offsets.size() / 2, time_offsets.end());
-  return time_offsets[time_offsets.size() / 2];
+rclcpp::Duration URGCWrapper::computeLatency(size_t count)
+{
+  if (count == 0 || count > 1000) {throw std::invalid_argument("Calibration sample count 1..1000");}
+  if ((options_.clock->get_clock_type() == RCL_ROS_TIME && options_.clock->ros_time_is_active())) {
+    throw std::runtime_error("Hardware latency calibration requires a wall-time ROS clock");
+  }
+  system_latency_ = rclcpp::Duration::from_nanoseconds(0);
+  const auto origin = getNativeClockOffset(1);
+  auto previous = rclcpp::Duration::from_nanoseconds(0);
+  std::vector<int64_t> offsets;
+  for (size_t i = 0; i < count; ++i) {
+    const auto scan = getTimeStampOffset(1) - origin;
+    const auto post = getNativeClockOffset(1) - origin;
+    // Durations are nanoseconds, not seconds.
+    const int64_t average = previous.nanoseconds() +
+      (post.nanoseconds() - previous.nanoseconds()) / 2;
+    offsets.push_back(scan.nanoseconds() - average);
+    previous = post;
+  }
+  system_latency_ = median(offsets);
+  if (std::abs(system_latency_.seconds()) > options_.read_timeout_ms / 1000.0) {
+    close();
+    throw std::runtime_error(
+        "Invalid calibration: timestamp wrap, clock jump or excessive latency");
+  }
+  return system_latency_ + getAngularTimeOffset();
 }
 }  // namespace urg_node

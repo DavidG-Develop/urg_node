@@ -2,6 +2,72 @@
 Changelog for package urg_node
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+1.2.0 prototype (WIP)
+---------------------
+* Add opt-in ``debug_connection`` logging for Ethernet/serial open results and
+  durations, measurement lifecycle, acquisition failures and the first valid
+  scan. Includes the work introduced by ``try debug connection`` and retains the
+  parameter, disabled by default, in both existing YAML configurations.
+* Replace competing device threads with one joined worker per instance, explicit
+  connection states and synchronized diagnostic/configuration snapshots. ROS
+  callbacks queue requests; they never access or destroy an active connection.
+* Preserve original URG error codes and transport details. Reject corrupted scans,
+  perform bounded verified QT/restart recovery, and require valid measurements
+  before declaring streaming healthy. Discard failed connections and retry with
+  capped exponential backoff and jitter; only stable streaming resets backoff.
+* Make wrapper construction and teardown exception-safe with RAII and transport
+  abort independent of stop acknowledgements. Interrupt I/O/backoff on shutdown;
+  join the worker and contain exceptions during component unload.
+* Separate consecutive errors from cumulative checksum, timeout, protocol,
+  recovery and reconnect counters. Reset consecutive errors after valid scans.
+  Add a watchdog based on validated scans and steady-clock frequency/age tracking.
+* Use cached metadata for diagnostics. Serialize status-service stop/query/restart
+  requests through the worker; reject disconnected, recovering and busy requests.
+  Qualify diagnostic task names with namespaces to prevent one sensor masking
+  another, and report ERROR during startup until streaming is validated.
+* Validate and apply committed runtime changes to frame, angles, cluster, skip,
+  latency and error_limit. Reject unsupported runtime changes explicitly.
+  error_limit now applies to consecutive boundary-aligned timeouts; checksum,
+  protocol and connection errors can trigger immediate recovery.
+* Add connection_timeout_ms, read_timeout_ms, reconnect_initial_delay_ms,
+  reconnect_max_delay_ms, reconnect_backoff_multiplier, reconnect_jitter,
+  reconnect_stable_time_ms, max_recovery_attempts, scan_watchdog_timeout_ms and
+  log_throttle_ms. Acquisition allows at least two expected scan periods;
+  cancellation remains independent of that budget.
+* Validate all four measurement modes, beam/intensity/echo bounds and geometry.
+  Repair reused multi-echo messages and detailed AR00/DL00 framing/CRC parsing.
+  Correct calibration units and timestamp wrap/order checks; use ROS time for
+  messages and steady time for deadlines and health.
+* Preserve standalone/component, serial/Ethernet and scan IPC support. Add a
+  two-UST-10LX component_container_mt launch with independent front/rear frames,
+  namespaces and the 192.168.55.10/11 endpoints. Repair existing launch APIs,
+  getID cleanup/endpoint validation and Python 3 IP-configuration I/O.
+* Move URG C repairs into DavidG-Develop/urg_c, tracked on ros2-devel in
+  additional_repos.repos. Restore the normal find_package/ament shared dependency
+  and remove the embedded library build. SONAME 2 changes the public C ABI:
+  rebuild all consumers against the fork; do not mix unrebuilt original-ABI
+  components in the same process. Commit/publish and pin the fork for deployment.
+* Add real SCIP TCP/PTY fault injection, a separate optional unpatched-library
+  regression (URG_BASELINE_PREFIX), two-instance concurrency, resource and
+  component-unload tests, plus separate URG_SANITIZERS builds. Normal and TSan
+  shared-dependency suites pass. Full ASan/UBSan/LeakSanitizer component teardown
+  is NOT clean: ROS/RMW/typesupport allocations are reported, also reproduced
+  with an independent ROS publisher containing no URG code. No suppression is
+  applied; standalone instrumented connection/protocol/resource cases pass.
+  TSan uses Fast DDS; earlier reports in prebuilt Cyclone/ROS libraries remain
+  unclassified, and the system ROS/DDS libraries are not fully instrumented.
+* Validate two physical UST-10LX sensors near 40 Hz, distance/intensity modes,
+  1009-beam cropping, status queries, cluster changes and component reloads.
+  Controlled rear checksum corruption recovers in about 140 ms and a controlled
+  TCP close reconnects in about 690 ms while the direct front remains near 40 Hz.
+  A subsequent shared-dependency hardware smoke test also passes both sensors
+  and four reload cycles. No test processes remain running.
+* Prototype limitations: spontaneous checksum origin and power-cycle-required
+  firmware refusal remain unverified. Extended soak, real cable/power failures,
+  calibrated acquisition timing, serial hardware and additional model/firmware
+  combinations still require validation. Host cleanup cannot recover firmware
+  that no longer accepts communication.
+
 1.1.2 (2025-05-23)
 ------------------
 * README syntax updates (`#112 <https://github.com/ros-drivers/urg_node/issues/112>`_)

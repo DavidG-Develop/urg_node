@@ -35,145 +35,111 @@
 #ifndef URG_NODE__URG_NODE_HPP_
 #define URG_NODE__URG_NODE_HPP_
 
-#include <chrono>
-#include <iostream>
-#include <memory>
-#include <string>
-#include <vector>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
 
 #include "diagnostic_updater/diagnostic_updater.hpp"
-#include "diagnostic_updater/publisher.hpp"
-#include "diagnostic_msgs/msg/diagnostic_status.hpp"
-
 #include "laser_proc/laser_publisher.hpp"
-
-#include "rcl_interfaces/msg/parameter.hpp"
-#include "rcl_interfaces/msg/set_parameters_result.hpp"
-
 #include "rclcpp/rclcpp.hpp"
-
 #include "std_srvs/srv/trigger.hpp"
-
 #include "urg_node_msgs/msg/status.hpp"
 #include "urg_node/urg_c_wrapper.hpp"
 
 namespace urg_node
 {
+enum class ConnectionState
+{
+  Disconnected, Connecting, Connected, Configuring, Calibrating,
+  Starting, Streaming, Recovering, Backoff, Stopping
+};
+const char * stateName(ConnectionState state);
+
+struct DriverSnapshot
+{
+  ConnectionState state{ConnectionState::Disconnected};
+  bool measurement_started{false};
+  MeasurementState measurement{MeasurementState::Stopped};
+  std::string vendor, product, firmware, firmware_date, protocol, device_id, device_status;
+  uint16_t sensor_error{0};
+  bool lockout{false};
+  ScanResult last_error;
+  std::string last_operation;
+  uint64_t scans{0}, consecutive_errors{0}, scan_errors{0}, checksum_errors{0};
+  uint64_t protocol_errors{0}, timeouts{0}, connection_failures{0};
+  uint64_t recovery_attempts{0}, successful_recoveries{0};
+  uint64_t reconnect_attempts{0}, successful_reconnects{0};
+  double expected_frequency{0}, actual_frequency{0}, system_latency{0}, user_latency{0};
+  int reconnect_backoff_ms{0};
+  double angle_min_limit{0}, angle_max_limit{0}, step_angle{0};
+  std::chrono::steady_clock::time_point last_valid_scan{};
+};
+
 class UrgNode : public rclcpp::Node
 {
 public:
-  explicit UrgNode(const rclcpp::NodeOptions & node_options = rclcpp::NodeOptions());
-
-  virtual ~UrgNode();
-
-  /**
-   * @brief Start's the nodes threads to run the lidar.
-   */
-  void run();
-
-  /**
-   * @brief Trigger an update of the lidar's status
-   * publish the latest known information about the lidar on latched topic.
-   * @return True on update successful, false otherwise.
-   */
-  bool updateStatus();
-
-  void initSetup();
+  explicit UrgNode(const rclcpp::NodeOptions & options = rclcpp::NodeOptions());
+  ~UrgNode() override;
+  void shutdown();  // Interrupt I/O and join once; also called by the destructor.
+  void run();  // Idempotent; constructor starts the worker.
+  void initSetup();  // Idempotent compatibility entry point.
+  bool updateStatus();  // Bounded synchronous compatibility API; ROS service is deferred.
+  DriverSnapshot snapshot() const;
 
 private:
-  bool connect();
+  struct Config
+  {
+    std::string ip_address, serial_port{"/dev/cu.usbmodem141101"}, frame{"laser"};
+    int ip_port{10940}, serial_baud{115200}, error_limit{4}, cluster{1}, skip{0};
+    bool calibrate{false}, intensity{false}, multiecho{false}, detailed{false}, debug{false};
+    double angle_min{-3.14}, angle_max{3.14}, latency{0}, tolerance{0.05}, window{5};
+    int connect_timeout{2000}, read_timeout{1000}, initial_delay{500}, max_delay{30000};
+    double multiplier{2.0}, jitter{0.2};
+    int max_recoveries{2}, watchdog{1000}, stable_time{10000}, log_throttle{2000};
+  };
+  using StatusCompletion = std::function<void(bool, const std::string &)>;
+  Config config() const;
+  static void applyParameters(Config & config, const std::vector<rclcpp::Parameter> & parameters);
+  static std::string validate(const Config & config);
+  rcl_interfaces::msg::SetParametersResult validateParameters(
+    const std::vector<rclcpp::Parameter> & parameters);
+  void commitParameters(const std::vector<rclcpp::Parameter> & parameters);
+  bool enqueueStatus(StatusCompletion completion);
+  void finishStatus(bool success, const std::string & reason);
+  void queryStatus(URGCWrapper & device, const Config & config);
+  void configure(URGCWrapper & device, const Config & config);
+  void worker() noexcept;
+  void setState(ConnectionState state);
+  bool stopping();
+  void populateFrequencyStatus(diagnostic_updater::DiagnosticStatusWrapper & status);
+  void populateDiagnosticsStatus(diagnostic_updater::DiagnosticStatusWrapper & status);
 
-  rcl_interfaces::msg::SetParametersResult param_change_callback(
-    const std::vector<rclcpp::Parameter> parameters);
-
-  void calibrate_time_offset();
-
-  void updateDiagnostics();
-
-  void populateDiagnosticsStatus(diagnostic_updater::DiagnosticStatusWrapper & stat);
-
-  void scanThread();
-
-  void statusCallback(
-    const std::shared_ptr<rmw_request_id_t> requestHeader,
-    const std_srvs::srv::Trigger::Request::SharedPtr req,
-    const std_srvs::srv::Trigger::Response::SharedPtr res);
-
-  std::thread run_thread_;
-  std::thread diagnostics_thread_;
-  std::thread scan_thread_;
-
-  std::unique_ptr<urg_node::URGCWrapper> urg_;
-
+  // All shared config, status requests and diagnostics are protected by this mutex.
+  // It is never held across device I/O, ROS publication, sleeps or thread joins.
+  mutable std::mutex mutex_;
+  std::condition_variable wake_;
+  Config config_;
+  DriverSnapshot snapshot_;
+  StatusCompletion status_request_;
+  bool status_in_progress_{false};
+  std::atomic_bool stop_{false};
+  std::mutex lifecycle_mutex_;
+  std::thread worker_;
+  std::once_flag setup_once_, run_once_;
+  const std::chrono::steady_clock::time_point start_time_{std::chrono::steady_clock::now()};
   diagnostic_updater::Updater diagnostic_updater_;
-  std::unique_ptr<diagnostic_updater::HeaderlessTopicDiagnostic> laser_freq_;
-  std::unique_ptr<diagnostic_updater::HeaderlessTopicDiagnostic> echoes_freq_;
-
-  std::mutex lidar_mutex_;
-
-  /*
-   * Non-const device properties.
-   * If you poll the driver for these
-   * while scanning is running, then the scan will probably fail.
-  */
-  std::string device_status_;
-  std::string vendor_name_;
-  std::string product_name_;
-  std::string firmware_version_;
-  std::string firmware_date_;
-  std::string protocol_version_;
-  std::string device_id_;
-  uint16_t error_code_;
-  int error_count_;
-  int error_limit_;
-  bool lockout_status_;
-  rclcpp::Duration system_latency_;
-  rclcpp::Duration user_latency_;
-  std::atomic_bool is_started_;
-  double freq_min_;
-  bool close_diagnostics_;
-  bool close_scan_;
-
-  std::string ip_address_;
-  int ip_port_;
-  std::string serial_port_;
-  int serial_baud_;
-
-  bool calibrate_time_;
-  bool synchronize_time_;
-  bool publish_intensity_;
-  bool publish_multiecho_;
-  double diagnostics_tolerance_;
-  double diagnostics_window_time_;
-  bool detailed_status_;
-  bool debug_connection_{false};
-  double angle_min_;
-  double angle_max_;
-  /**
-   * Divide the number of rays per scan by cluster_ (if cluster_ == 10, you get 1/10 ray per scan)
-   * */
-  int cluster_;  // default : 1, range : 1 to 100
-  /** Reduce the rate of scans */
-  int skip_;  // default : 0, range : 0 to 9
-
-  /** The default user latency value. */
-  double default_user_latency_;
-
-  /** The laser tf frame id. */
-  std::string laser_frame_id_;
-
-  volatile bool service_yield_;
-
   rclcpp::Publisher<sensor_msgs::msg::LaserScan>::SharedPtr laser_pub_;
   std::unique_ptr<laser_proc::LaserPublisher> echoes_pub_;
   rclcpp::Publisher<urg_node_msgs::msg::Status>::SharedPtr status_pub_;
-
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr status_service_;
-
-  //  Need to hold reference to callback, or it gets deregistered
-  rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr parameters_callback_handle_;
+  rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr parameters_callback_;
+  rclcpp::node_interfaces::PostSetParametersCallbackHandle::SharedPtr post_parameters_callback_;
 };
 }  // namespace urg_node
-
 #endif  // URG_NODE__URG_NODE_HPP_

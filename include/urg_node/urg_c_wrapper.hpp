@@ -35,233 +35,166 @@
 #define URG_NODE__URG_C_WRAPPER_HPP_
 
 #include <chrono>
-#include <limits>
-#include <sstream>
+#include <cstdint>
+#include <functional>
+#include <memory>
 #include <stdexcept>
 #include <string>
-#include <vector>
+#include <utility>
 
 #include "rclcpp/rclcpp.hpp"
-
 #include "sensor_msgs/msg/laser_scan.hpp"
 #include "sensor_msgs/msg/multi_echo_laser_scan.hpp"
 
-#include "urg_c/urg_sensor.h"
-#include "urg_c/urg_utils.h"
-
 namespace urg_node
 {
+struct URGStatus
+{
+  uint16_t status{0}, operating_mode{0}, area_number{0};
+  bool error_status{false};
+  uint16_t error_code{0};
+  bool lockout_status{false};
+};
+struct UrgDetectionReport
+{
+  uint16_t status{0}, area{0}, distance{0};
+  float angle{0};
+};
+struct EthernetConnection {std::string ip_address; int ip_port;};
+struct SerialConnection {std::string serial_port; int serial_baud;};
 
-class URGStatus
+struct IOOptions
+{
+  int connection_timeout_ms{2000};
+  int read_timeout_ms{1000};
+  std::function<bool()> cancelled;
+  rclcpp::Clock::SharedPtr clock;
+};
+
+enum class ErrorCategory {None, Checksum, Protocol, Timeout, Connection, Configuration,
+  Sensor, Unsupported, Internal};
+enum class MeasurementState {Unknown, Stopped, Active};
+struct ScanResult
+{
+  bool success{false};
+  int error_code{0};
+  std::string operation;
+  int transport_errno{0};
+  std::string description;
+  std::string sensor_status;
+  ErrorCategory category{ErrorCategory::None};
+  bool connection_usable{false};
+  MeasurementState measurement{MeasurementState::Unknown};
+  bool protocol_synchronized{false};
+  bool recovery_required{false};
+  bool reconnect_required{false};
+  int beams{0};
+  std::chrono::nanoseconds duration{0};
+};
+
+class DeviceError : public std::runtime_error
 {
 public:
-  URGStatus()
-  {
-    status = 0;
-    operating_mode = 0;
-    area_number = 0;
-    error_status = false;
-    error_code = 0;
-    lockout_status = false;
-  }
+  explicit DeviceError(ScanResult result)
+  : std::runtime_error(result.description), result_(std::move(result)) {}
+  const ScanResult & result() const {return result_;}
 
-  uint16_t status;
-  uint16_t operating_mode;
-  uint16_t area_number;
-  bool error_status;
-  uint16_t error_code;
-  bool lockout_status;
+private:
+  ScanResult result_;
 };
 
-class UrgDetectionReport
-{
-public:
-  UrgDetectionReport()
-  {
-    status = 0;
-    area = 0;
-    distance = 0;
-    angle = 0;
-  }
-
-  uint16_t status;
-  uint16_t area;
-  uint16_t distance;
-  float angle;
-};
-
-struct EthernetConnection
-{
-  std::string ip_address;
-  int ip_port;
-};
-
-struct SerialConnection
-{
-  std::string serial_port;
-  int serial_baud;
-};
-
+// Not internally concurrent. One owner must serialize all calls, including destruction.
 class URGCWrapper
 {
 public:
   URGCWrapper(
-    const EthernetConnection & connection,
-    bool & using_intensity, bool & using_multiecho,
-    const rclcpp::Logger & logger = rclcpp::get_logger("urg_c_wrapper"),
-    bool debug_connection = false);
-
+    const EthernetConnection & connection, bool & using_intensity,
+    bool & using_multiecho, const rclcpp::Logger & logger = rclcpp::get_logger("urg_c_wrapper"),
+    bool debug_connection = false, IOOptions options = IOOptions());
   URGCWrapper(
-    const SerialConnection & connection,
-    bool & using_intensity, bool & using_multiecho,
-    const rclcpp::Logger & logger = rclcpp::get_logger("urg_c_wrapper"),
-    bool debug_connection = false);
-
-  ~URGCWrapper();
+    const SerialConnection & connection, bool & using_intensity,
+    bool & using_multiecho, const rclcpp::Logger & logger = rclcpp::get_logger("urg_c_wrapper"),
+    bool debug_connection = false, IOOptions options = IOOptions());
+  ~URGCWrapper() noexcept;
+  URGCWrapper(const URGCWrapper &) = delete;
+  URGCWrapper & operator=(const URGCWrapper &) = delete;
 
   void start();
-
   void stop();
-
+  void close() noexcept;
+  bool recover();  // bounded QT synchronization; leaves measurement stopped
   bool isStarted() const;
+  bool canQuery() const {return synchronized_ && !started_;}
+  bool refreshStatus();  // only legal when stopped and synchronized
+  ScanResult acquireScan(sensor_msgs::msg::LaserScan & msg);
+  ScanResult acquireScan(sensor_msgs::msg::MultiEchoLaserScan & msg);
+  bool grabScan(sensor_msgs::msg::LaserScan & msg) {return acquireScan(msg).success;}
+  bool grabScan(sensor_msgs::msg::MultiEchoLaserScan & msg) {return acquireScan(msg).success;}
+  const ScanResult & lastResult() const {return last_result_;}
 
   double getRangeMin() const;
-
   double getRangeMax() const;
-
   double getAngleMin() const;
-
   double getAngleMax() const;
-
   double getAngleMinLimit() const;
-
   double getAngleMaxLimit() const;
-
   double getAngleIncrement() const;
-
   double getScanPeriod() const;
-
   double getTimeIncrement() const;
-
-  std::string getIPAddress() const;
-
-  int getIPPort() const;
-
-  std::string getSerialPort() const;
-
-  int getSerialBaud() const;
-
+  std::string getIPAddress() const {return ip_address_;}
+  int getIPPort() const {return ip_port_;}
+  std::string getSerialPort() const {return serial_port_;}
+  int getSerialBaud() const {return serial_baud_;}
   std::string getVendorName();
-
   std::string getProductName();
-
   std::string getFirmwareVersion();
-
   std::string getFirmwareDate();
-
   std::string getProtocolVersion();
-
   std::string getDeviceID();
-
-  rclcpp::Duration getComputedLatency() const;
-
-  rclcpp::Duration getUserLatency() const;
-
-  std::string getSensorStatus();
-
-  std::string getSensorState();
-
-  void setFrameId(const std::string & frame_id);
-
-  void setUserLatency(const double latency);
-
+  std::string getSensorStatus();  // cached, never issues commands
+  std::string getSensorState();  // cached
+  rclcpp::Duration getComputedLatency() const {return system_latency_;}
+  rclcpp::Duration getUserLatency() const {return user_latency_;}
+  void setFrameId(const std::string & frame_id) {frame_id_ = frame_id;}
+  void setUserLatency(double latency);
   bool setAngleLimitsAndCluster(double & angle_min, double & angle_max, int cluster);
-
   void setSkip(int skip);
-
   rclcpp::Duration computeLatency(size_t num_measurements);
-
-  bool grabScan(sensor_msgs::msg::LaserScan & msg);
-
-  bool grabScan(sensor_msgs::msg::MultiEchoLaserScan & msg);
-
   bool getAR00Status(URGStatus & status);
-
   bool getDL00Status(UrgDetectionReport & report);
 
 private:
-  void initialize(bool & using_intensity, bool & using_multiecho);
-
-  bool isIntensitySupported();
-
-  bool isMultiEchoSupported();
-
+  struct Device;
+  std::unique_ptr<Device> device_;
+  [[noreturn]] void fail(const std::string & operation, int code);
+  void open(bool intensity, bool multiecho);
+  void initialize(bool intensity, bool multiecho);
+  ScanResult read();
+  rclcpp::Time scanStamp() const;
   rclcpp::Duration getAngularTimeOffset() const;
+  rclcpp::Duration getNativeClockOffset(size_t count);
+  rclcpp::Duration getTimeStampOffset(size_t count);
+  std::string sendCommand(const std::string & command);
+  bool validateStatusFrame(
+    const std::string & response, const std::string & command,
+    size_t minimum_size, std::string & body) const;
 
-  rclcpp::Duration getNativeClockOffset(size_t num_measurements);
-
-  rclcpp::Duration getTimeStampOffset(size_t num_measurements);
-
-  /**
-   * @brief Set the Hokuyo URG-04LX from SCIP 1.1 mode to SCIP 2.0 mode.
-   * @returns True if successful and false if not.
-   */
-  bool setToSCIP2();
-
-  /**
-   * @brief calculate the crc of a given set of bytes.
-   * @param bytes The bytes array to be processed.
-   * @param size The size of the bytes array.
-   * @return the calculated CRC of the bytes.
-   */
-  uint16_t checkCRC(const char * bytes, const uint32_t size);
-
-  /**
-   * @brief Send an arbitrary serial command to the lidar. These commands
-   * can also be sent via the ethernet socket.
-   * @param cmd The arbitrary command fully formatted to be sent as provided
-   * @returns The textual response of the Lidar, empty if, but may return lidar's own error string.
-   */
-  std::string sendCommand(std::string cmd);
-
-  std::string ip_address_;
-  int ip_port_;
-  std::string serial_port_;
-  int serial_baud_;
-
-  std::string frame_id_;  ///< Output frame_id for each laserscan.
-
-  urg_t urg_;
-  bool started_;
-
-  // TODO(karsten1987): Verify the real data type of this
-  // cppcheck complains that `long` isn't type safe.
-  // ignoring this check for now given that this requires changes in urg_c as well.
-  std::vector<long> data_;  // NOLINT
-  std::vector<unsigned short> intensity_;  // NOLINT
-
-  bool use_intensity_;
-  bool use_multiecho_;
-  urg_measurement_type_t measurement_type_;
-  int first_step_;
-  int last_step_;
-  int cluster_;
-  int skip_;
-
-  rclcpp::Duration system_latency_;
-  rclcpp::Duration user_latency_;
-
-  double hardware_clock_;
-  long last_hardware_time_stamp_;  // NOLINT
-  double hardware_clock_adj_;
-  const double adj_alpha_ = .01;
-  uint64_t adj_count_;
-
-  /// Logger object used for debug info
+  std::string ip_address_, serial_port_, frame_id_;
+  int ip_port_{0}, serial_baud_{0};
+  int first_step_{0}, last_step_{0}, cluster_{1}, skip_{0};
+  bool use_intensity_{false}, use_multiecho_{false}, started_{false}, synchronized_{false};
+  bool received_scan_{false};
+  int measurement_type_{0};
+  int64_t scan_stamp_ns_{0};
+  int64_t sensor_elapsed_ns_{0}, first_header_steady_ns_{0};
+  long previous_sensor_stamp_{-1};  // NOLINT(runtime/int)
+  rclcpp::Duration system_latency_{std::chrono::seconds(0)};
+  rclcpp::Duration user_latency_{std::chrono::seconds(0)};
+  std::string vendor_, product_, firmware_, firmware_date_, protocol_, id_, status_, state_;
+  ScanResult last_result_;
   rclcpp::Logger logger_;
   bool debug_connection_;
-  bool received_scan_{false};
+  IOOptions options_;
 };
 }  // namespace urg_node
-
 #endif  // URG_NODE__URG_C_WRAPPER_HPP_

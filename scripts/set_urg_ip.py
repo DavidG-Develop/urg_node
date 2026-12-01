@@ -34,18 +34,11 @@ import socket
 
 def parse_and_validate_ipv4(argument, name):
     """Each address must have 4."""
-    if len(argument.split('.')) != 4:
-        print('Invalid %s, must be of the form xxx.yyy.zzz.www' % name)
-        exit(-1)
-    parsed = ''
-    for x in argument.split('.'):
-        if len(x) > 3:
-            print('Invalid %s, must be of the form xxx.yyy.zzz.www' % name)
-            exit(-1)
-        while len(x) < 3:
-            x = '0' + x
-        parsed += x
-    return parsed
+    octets = argument.split('.')
+    if len(octets) != 4 or any(not x.isascii() or not x.isdecimal() or
+                               not 0 <= int(x) <= 255 for x in octets):
+        raise ValueError('Invalid %s: expected four octets in range 0..255' % name)
+    return ''.join('%03d' % int(x) for x in octets)
 
 
 if __name__ == '__main__':
@@ -66,18 +59,19 @@ if __name__ == '__main__':
     msg = '$IP' + ip + nm + gw + '\x0a'
 
     print('Connecting to %s' % args.ip)
-    sock = socket.socket()
-    sock.connect((args.ip, 10940))
-
-    print('Updating settings')
-    sock.send(msg)
-    try:
-        sock.settimeout(5)
-        returned = sock.recv(40)
-    except socket.timeout:
-        print('Laser did not return any packet, is probably not updated.')
-        exit(-1)
-    if msg != returned:
-        print('Laser does not appear to have updated')
-        exit(-1)
+    packet = msg.encode('ascii')
+    with socket.create_connection((args.ip, 10940), timeout=5) as sock:
+        print('Updating settings')
+        sock.sendall(packet)
+        returned = b''
+        try:
+            while len(returned) < len(packet):
+                chunk = sock.recv(len(packet) - len(returned))
+                if not chunk:
+                    break
+                returned += chunk
+        except socket.timeout:
+            raise SystemExit('Laser did not return a complete response; settings are unconfirmed.')
+    if packet != returned:
+        raise SystemExit('Laser did not confirm the requested settings.')
     print('Done updating, cycle power on laser')

@@ -33,592 +33,725 @@
 
 #include "urg_node/urg_node.hpp"
 
-#include <memory>
-#include <string>
-#include <vector>
+#include <algorithm>
+#include <cmath>
+#include <deque>
+#include <future>
+#include <limits>
+#include <random>
+#include <stdexcept>
+#include <utility>
 
 namespace urg_node
 {
+using Steady = std::chrono::steady_clock;
+using Milliseconds = std::chrono::milliseconds;
 
-// Useful typedefs
-typedef diagnostic_updater::FrequencyStatusParam FrequencyStatusParam;
-
-UrgNode::UrgNode(const rclcpp::NodeOptions & node_options)
-: Node("urg_node", node_options),
-  diagnostic_updater_(this),
-  error_code_(0),
-  error_count_(0),
-  error_limit_(4),
-  lockout_status_(false),
-  system_latency_(std::chrono::seconds(0)),
-  user_latency_(std::chrono::seconds(0)),
-  is_started_(false),
-  close_diagnostics_(true),
-  close_scan_(true),
-  ip_address_(""),
-  ip_port_(10940),
-  serial_port_("/dev/cu.usbmodem141101"),
-  serial_baud_(115200),
-  calibrate_time_(false),
-  publish_intensity_(false),
-  publish_multiecho_(false),
-  diagnostics_tolerance_(0.05),
-  diagnostics_window_time_(5.0),
-  detailed_status_(false),
-  angle_min_(-3.14),
-  angle_max_(3.14),
-  cluster_(1),
-  skip_(0),
-  default_user_latency_(0.0),
-  laser_frame_id_("laser"),
-  service_yield_(true)
+const char * stateName(ConnectionState state)
 {
-  (void) synchronize_time_;
+  switch (state) {
+    case ConnectionState::Disconnected: return "DISCONNECTED";
+    case ConnectionState::Connecting: return "CONNECTING";
+    case ConnectionState::Connected: return "CONNECTED";
+    case ConnectionState::Configuring: return "CONFIGURING";
+    case ConnectionState::Calibrating: return "CALIBRATING";
+    case ConnectionState::Starting: return "STARTING";
+    case ConnectionState::Streaming: return "STREAMING";
+    case ConnectionState::Recovering: return "RECOVERING";
+    case ConnectionState::Backoff: return "BACKOFF";
+    case ConnectionState::Stopping: return "STOPPING";
+  }
+  return "UNKNOWN";
+}
+
+UrgNode::UrgNode(const rclcpp::NodeOptions & options)
+: Node("urg_node", options), diagnostic_updater_(
+    this, 1.0, diagnostic_msgs::msg::DiagnosticStatus::ERROR)
+{
   initSetup();
+  run();  // Last potentially throwing constructor operation.
 }
 
 void UrgNode::initSetup()
 {
-  // Declare parameters so we can change these later.
-  ip_address_ = this->declare_parameter<std::string>("ip_address", ip_address_);
-  ip_port_ = this->declare_parameter<int>("ip_port", ip_port_);
-  laser_frame_id_ = this->declare_parameter<std::string>("laser_frame_id", laser_frame_id_);
-  serial_port_ = this->declare_parameter<std::string>("serial_port", serial_port_);
-  serial_baud_ = this->declare_parameter<int>("serial_baud", serial_baud_);
-  calibrate_time_ = this->declare_parameter<bool>("calibrate_time", calibrate_time_);
-  publish_intensity_ = this->declare_parameter<bool>("publish_intensity", publish_intensity_);
-  publish_multiecho_ = this->declare_parameter<bool>("publish_multiecho", publish_multiecho_);
-  error_limit_ = this->declare_parameter<int>("error_limit", error_limit_);
-  diagnostics_tolerance_ = this->declare_parameter<double>(
-    "diagnostics_tolerance",
-    diagnostics_tolerance_);
-  diagnostics_window_time_ = this->declare_parameter<double>(
-    "diagnostics_window_time",
-    diagnostics_window_time_);
-  detailed_status_ = this->declare_parameter<bool>("get_detailed_status", detailed_status_);
-  default_user_latency_ = this->declare_parameter<double>(
-    "default_user_latency",
-    default_user_latency_);
-  angle_min_ = this->declare_parameter<double>("angle_min", angle_min_);
-  angle_max_ = this->declare_parameter<double>("angle_max", angle_max_);
-  skip_ = this->declare_parameter<int>("skip", skip_);
-  cluster_ = this->declare_parameter<int>("cluster", cluster_);
-
-  debug_connection_ = this->declare_parameter<bool>("debug_connection", false);
-
-  // Set up publishers and diagnostics updaters, we only need one
-  if (publish_multiecho_) {
-    echoes_pub_ =
-      std::make_unique<laser_proc::LaserPublisher>(this->get_node_topics_interface(), 20);
-  } else {
-    laser_pub_ = this->create_publisher<sensor_msgs::msg::LaserScan>("scan", 20);
-  }
-
-  status_service_ = this->create_service<std_srvs::srv::Trigger>(
-    "update_laser_status",
-    std::bind(
-      &UrgNode::statusCallback, this,
-      std::placeholders::_1, std::placeholders::_2, std::placeholders::_3));
-
-  // TODO(karsten1987): ros2 does not have latched topics yet, need to play with QoS
-  status_pub_ = this->create_publisher<urg_node_msgs::msg::Status>("laser_status", 1);
-
-  diagnostic_updater_.add("Hardware Status", this, &UrgNode::populateDiagnosticsStatus);
-
-  parameters_callback_handle_ = this->add_on_set_parameters_callback(
-    std::bind(
-      &UrgNode::param_change_callback, this,
-      std::placeholders::_1));
-
-  // Put this in a separate thread since it might take a while to connect
-  run_thread_ = std::thread(std::bind(&UrgNode::run, this));
-}
-
-UrgNode::~UrgNode()
-{
-  if (run_thread_.joinable()) {
-    run_thread_.join();
-  }
-  if (diagnostics_thread_.joinable()) {
-    // Clean up our diagnostics thread.
-    close_diagnostics_ = true;
-    diagnostics_thread_.join();
-  }
-  if (scan_thread_.joinable()) {
-    close_scan_ = true;
-    scan_thread_.join();
-  }
-}
-
-bool UrgNode::updateStatus()
-{
-  bool result = false;
-  service_yield_ = true;
-  std::unique_lock<std::mutex> lock(lidar_mutex_);
-
-  if (urg_) {
-    device_status_ = urg_->getSensorStatus();
-
-    if (detailed_status_) {
-      URGStatus status;
-      if (urg_->getAR00Status(status)) {
-        urg_node_msgs::msg::Status msg;
-        msg.operating_mode = status.operating_mode;
-        msg.error_status = status.error_status;
-        msg.error_code = status.error_code;
-        msg.lockout_status = status.lockout_status;
-
-        lockout_status_ = status.lockout_status;
-        error_code_ = status.error_code;
-
-        UrgDetectionReport report;
-        if (urg_->getDL00Status(report)) {
-          msg.area_number = report.area;
-          msg.distance = report.distance;
-          msg.angle = report.angle;
-        } else {
-          RCLCPP_WARN(this->get_logger(), "Failed to get detection report.");
+  std::call_once(setup_once_, [this] {
+      rcl_interfaces::msg::ParameterDescriptor fixed;
+      fixed.read_only = true;
+      auto integer = [this](const std::string & name, int value,
+      const rcl_interfaces::msg::ParameterDescriptor & descriptor =
+      rcl_interfaces::msg::ParameterDescriptor()) {
+        const auto result = declare_parameter<int64_t>(name, value, descriptor);
+        if (result < std::numeric_limits<int>::min() || result > std::numeric_limits<int>::max()) {
+          throw std::invalid_argument(name + " overflows a driver integer");
         }
-        // Publish the status on the latched topic for inspection.
-        status_pub_->publish(msg);
-        result = true;
+        return static_cast<int>(result);
+      };
+      config_.ip_address = declare_parameter<std::string>("ip_address", "", fixed);
+      config_.ip_port = integer("ip_port", config_.ip_port, fixed);
+      config_.serial_port = declare_parameter<std::string>("serial_port", config_.serial_port,
+        fixed);
+      config_.serial_baud = integer("serial_baud", config_.serial_baud, fixed);
+      config_.calibrate = declare_parameter<bool>("calibrate_time", config_.calibrate, fixed);
+      config_.intensity = declare_parameter<bool>("publish_intensity", config_.intensity, fixed);
+      config_.multiecho = declare_parameter<bool>("publish_multiecho", config_.multiecho, fixed);
+      config_.detailed = declare_parameter<bool>("get_detailed_status", config_.detailed, fixed);
+      config_.debug = declare_parameter<bool>("debug_connection", config_.debug, fixed);
+      config_.tolerance = declare_parameter<double>("diagnostics_tolerance", config_.tolerance,
+        fixed);
+      config_.window = declare_parameter<double>("diagnostics_window_time", config_.window, fixed);
+      config_.connect_timeout = integer("connection_timeout_ms",
+        config_.connect_timeout, fixed);
+      config_.read_timeout = integer("read_timeout_ms", config_.read_timeout, fixed);
+      config_.initial_delay = integer("reconnect_initial_delay_ms",
+        config_.initial_delay, fixed);
+      config_.max_delay = integer("reconnect_max_delay_ms", config_.max_delay,
+        fixed);
+      config_.multiplier = declare_parameter<double>("reconnect_backoff_multiplier",
+        config_.multiplier, fixed);
+      config_.jitter = declare_parameter<double>("reconnect_jitter", config_.jitter, fixed);
+      config_.max_recoveries = integer("max_recovery_attempts",
+        config_.max_recoveries, fixed);
+      config_.watchdog = integer("scan_watchdog_timeout_ms", config_.watchdog,
+        fixed);
+      config_.stable_time = integer("reconnect_stable_time_ms", config_.stable_time,
+        fixed);
+      config_.log_throttle = integer("log_throttle_ms", config_.log_throttle, fixed);
+      config_.frame = declare_parameter<std::string>("laser_frame_id", config_.frame);
+      config_.error_limit = integer("error_limit", config_.error_limit);
+      config_.latency = declare_parameter<double>("default_user_latency", config_.latency);
+      config_.angle_min = declare_parameter<double>("angle_min", config_.angle_min);
+      config_.angle_max = declare_parameter<double>("angle_max", config_.angle_max);
+      config_.cluster = integer("cluster", config_.cluster);
+      config_.skip = integer("skip", config_.skip);
+      const auto invalid = validate(config_);
+      if (!invalid.empty()) {throw std::invalid_argument(invalid);}
+      if (config_.multiecho) {
+        echoes_pub_ = std::make_unique<laser_proc::LaserPublisher>(get_node_topics_interface(), 20);
       } else {
-        RCLCPP_WARN(this->get_logger(), "Failed to retrieve status");
-        urg_node_msgs::msg::Status msg;
-        status_pub_->publish(msg);
+        laser_pub_ = create_publisher<sensor_msgs::msg::LaserScan>("scan", 20);
       }
-    }
-  }
-  return result;
-}
-
-void UrgNode::statusCallback(
-  const std::shared_ptr<rmw_request_id_t> request_header,
-  const std_srvs::srv::Trigger::Request::SharedPtr req,
-  const std_srvs::srv::Trigger::Response::SharedPtr res)
-{
-  (void) request_header;
-  (void) req;
-
-  RCLCPP_INFO(this->get_logger(), "Got update lidar status callback");
-  res->success = false;
-  res->message = "Laser not ready";
-
-  if (updateStatus()) {
-    res->message = "Status retrieved";
-    res->success = true;
-  } else {
-    res->message = "Failed to update status";
-    res->success = false;
-  }
-}
-
-rcl_interfaces::msg::SetParametersResult UrgNode::param_change_callback(
-  const std::vector<rclcpp::Parameter> parameters)
-{
-  auto result = rcl_interfaces::msg::SetParametersResult();
-  result.successful = true;
-
-  // Will concat a string explaining why it failed,
-  // should only be used for logging and user interfaces.
-  std::stringstream string_result;
-
-  for (auto parameter : parameters) {
-    rclcpp::ParameterType parameter_type = parameter.get_type();
-
-    if (parameter.get_name().compare("laser_frame_id") == 0) {
-      if (parameter_type == rclcpp::ParameterType::PARAMETER_STRING) {
-        result.successful &= true;
-      } else {
-        string_result << "The parameter " << parameter.get_name() <<
-          " is of the wrong type, should be a string.\n";
-        result.successful = false;
-      }
-
-    } else if (parameter.get_name().compare("error_limit") == 0) {
-      if (parameter_type == rclcpp::ParameterType::PARAMETER_INTEGER) {
-        // TODO(tbd) check if value = 0 is okay
-        if (parameter.as_int() >= 0) {
-          result.successful &= true;
-        } else {
-          string_result << "The parameter " << parameter.get_name() << " should be > 0.\n";
-          result.successful = false;
-        }
-      } else {
-        string_result << "The parameter " << parameter.get_name() <<
-          " is of the wrong type, should be an integer.\n";
-        result.successful = false;
-      }
-
-    } else if (parameter.get_name().compare("default_user_latency") == 0) {
-      if (parameter_type == rclcpp::ParameterType::PARAMETER_INTEGER ||
-        parameter_type == rclcpp::ParameterType::PARAMETER_DOUBLE)
-      {
-        result.successful &= true;
-      } else {
-        string_result << "The parameter " << parameter.get_name() <<
-          " is of the wrong type, should be an integer or a double.\n";
-        result.successful = false;
-      }
-
-    } else if (parameter.get_name().compare("angle_min") == 0) {
-      if (parameter_type == rclcpp::ParameterType::PARAMETER_INTEGER ||
-        parameter_type == rclcpp::ParameterType::PARAMETER_DOUBLE)
-      {
-        result.successful &= true;
-      } else {
-        string_result << "The parameter " << parameter.get_name() <<
-          " is of the wrong type, should be an integer or a double.\n";
-        result.successful = false;
-      }
-
-    } else if (parameter.get_name().compare("angle_max") == 0) {
-      if (parameter_type == rclcpp::ParameterType::PARAMETER_INTEGER ||
-        parameter_type == rclcpp::ParameterType::PARAMETER_DOUBLE)
-      {
-        result.successful &= true;
-      } else {
-        string_result << "The parameter " << parameter.get_name() <<
-          " is of the wrong type, should be an integer or a double.\n";
-        result.successful = false;
-      }
-
-    } else if (parameter.get_name().compare("cluster") == 0) {
-      if (parameter_type == rclcpp::ParameterType::PARAMETER_INTEGER) {
-        if (parameter.as_int() >= 1 && parameter.as_int() <= 99) {
-          result.successful &= true;
-        } else {
-          string_result << "The parameter " << parameter.get_name() <<
-            " should be between 1 and 99.\n";
-          result.successful = false;
-        }
-      } else {
-        string_result << "The parameter " << parameter.get_name() <<
-          " is of the wrong type, should be an integer.\n";
-        result.successful = false;
-      }
-
-    } else if (parameter.get_name().compare("skip") == 0) {
-      if (parameter_type == rclcpp::ParameterType::PARAMETER_INTEGER) {
-        if (parameter.as_int() >= 0 && parameter.as_int() <= 9) {
-          result.successful &= true;
-        } else {
-          string_result << "The parameter " << parameter.get_name() <<
-            " should be between 0 and 9.\n";
-          result.successful = false;
-        }
-      } else {
-        string_result << "The parameter " << parameter.get_name() <<
-          " is of the wrong type, should be an integer.\n";
-        result.successful = false;
-      }
-    }
-  }
-  result.reason = string_result.str();
-
-  return result;
-}
-
-void UrgNode::calibrate_time_offset()
-{
-  std::unique_lock<std::mutex> lock(lidar_mutex_);
-  if (!urg_) {
-    RCLCPP_DEBUG(this->get_logger(), "Unable to calibrate time offset. Not Ready.");
-    return;
-  }
-  try {
-    // Don't let outside interruption effect lidar offset.
-    RCLCPP_INFO(this->get_logger(), "Starting calibration. This will take a few seconds.");
-    RCLCPP_WARN(this->get_logger(), "Time calibration is still experimental.");
-    rclcpp::Duration latency = urg_->computeLatency(10);
-    system_latency_ = urg_->getComputedLatency();
-    user_latency_ = urg_->getUserLatency();
-    RCLCPP_INFO(
-      this->get_logger(), "Calibration finished. Latency is: %.4f sec.",
-      (double)(latency.nanoseconds() * 1e-9));
-  } catch (const std::runtime_error & e) {
-    RCLCPP_FATAL(this->get_logger(), "Could not calibrate time offset: %s", e.what());
-    throw e;
-  }
-}
-
-// Diagnostics update task to be run in a thread.
-void UrgNode::updateDiagnostics()
-{
-  while (!close_diagnostics_) {
-    diagnostic_updater_.force_update();
-    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-  }
-}
-
-// Populate a diagnostics status message.
-void UrgNode::populateDiagnosticsStatus(diagnostic_updater::DiagnosticStatusWrapper & stat)
-{
-  if (!urg_) {
-    stat.summary(
-      diagnostic_msgs::msg::DiagnosticStatus::ERROR,
-      "Not Connected");
-    return;
-  }
-
-  if (!ip_address_.empty()) {
-    stat.add("IP Address", ip_address_);
-    stat.add("IP Port", ip_port_);
-  } else {
-    stat.add("Serial Port", serial_port_);
-    stat.add("Serial Baud", serial_baud_);
-  }
-
-  if (!is_started_) {
-    stat.summary(
-      diagnostic_msgs::msg::DiagnosticStatus::ERROR,
-      "Not Connected: " + device_status_);
-  } else if (device_status_ != std::string("Sensor works well.") &&  //NOLINT
-    device_status_ != std::string("Stable 000 no error.") &&
-    device_status_ != std::string("sensor is working normally"))
-  {
-    stat.summary(
-      diagnostic_msgs::msg::DiagnosticStatus::ERROR,
-      "Abnormal status: " + device_status_);
-  } else if (error_code_ != 0) {
-    stat.summaryf(
-      diagnostic_msgs::msg::DiagnosticStatus::ERROR,
-      "Lidar reporting error code: %X",
-      error_code_);
-  } else if (lockout_status_) {
-    stat.summary(
-      diagnostic_msgs::msg::DiagnosticStatus::ERROR,
-      "Lidar locked out.");
-  } else {
-    stat.summary(
-      diagnostic_msgs::msg::DiagnosticStatus::OK,
-      "Streaming");
-  }
-
-  stat.add("Vendor Name", vendor_name_);
-  stat.add("Product Name", product_name_);
-  stat.add("Firmware Version", firmware_version_);
-  stat.add("Firmware Date", firmware_date_);
-  stat.add("Protocol Version", protocol_version_);
-  stat.add("Device ID", device_id_);
-  stat.add("Computed Latency", system_latency_.nanoseconds());
-  stat.add("User Time Offset", user_latency_.nanoseconds());
-
-  // Things not explicitly required by REP-0138, but still interesting.
-  stat.add("Device Status", device_status_);
-  stat.add("Scan Retrieve Error Count", error_count_);
-
-  stat.add("Lidar Error Code", error_code_);
-  stat.add("Locked out", lockout_status_);
-}
-
-bool UrgNode::connect()
-{
-  // Don't let external access to retrieve
-  // status during the connection process.
-  std::unique_lock<std::mutex> lock(lidar_mutex_);
-
-  try {
-    urg_.reset();  // Clear any previous connections();
-    if (!ip_address_.empty()) {
-      EthernetConnection connection{ip_address_, ip_port_};
-      urg_.reset(
-        new urg_node::URGCWrapper(
-          connection,
-          publish_intensity_, publish_multiecho_, this->get_logger(), debug_connection_));
-    } else {
-      SerialConnection connection{serial_port_, serial_baud_};
-      urg_.reset(
-        new urg_node::URGCWrapper(
-          connection,
-          publish_intensity_, publish_multiecho_, this->get_logger(), debug_connection_));
-    }
-
-    std::stringstream ss;
-    ss << "Connected to";
-    if (publish_multiecho_) {
-      ss << " multiecho";
-    }
-    if (!ip_address_.empty()) {
-      ss << " network";
-    } else {
-      ss << " serial";
-    }
-    ss << " device with";
-    if (publish_intensity_) {
-      ss << " intensity and";
-    }
-    ss << " ID: " << urg_->getDeviceID();
-    RCLCPP_INFO(this->get_logger(), "%s", ss.str().c_str());
-
-    device_status_ = urg_->getSensorStatus();
-    vendor_name_ = urg_->getVendorName();
-    product_name_ = urg_->getProductName();
-    firmware_version_ = urg_->getFirmwareVersion();
-    firmware_date_ = urg_->getFirmwareDate();
-    protocol_version_ = urg_->getProtocolVersion();
-    device_id_ = urg_->getDeviceID();
-
-    if (urg_) {
-      diagnostic_updater_.setHardwareID(urg_->getDeviceID());
-    }
-
-    // Configure initial properties (in place of initial dynamic reconfigure)
-
-    // The publish frequency changes based on the number of skipped scans.
-    // Update accordingly here.
-    freq_min_ = 1.0 / (urg_->getScanPeriod() * (skip_ + 1));
-
-    urg_->setAngleLimitsAndCluster(angle_min_, angle_max_, cluster_);
-    urg_->setSkip(skip_);
-
-    urg_->setFrameId(laser_frame_id_);
-    urg_->setUserLatency(default_user_latency_);
-
-    return true;
-  } catch (const std::runtime_error & e) {
-    RCLCPP_ERROR(this->get_logger(), "Error connecting to Hokuyo: %s", e.what());
-    urg_.reset();
-    return false;
-  } catch (const std::exception & e) {
-    RCLCPP_ERROR(this->get_logger(), "Unknown error connecting to Hokuyo: %s", e.what());
-    urg_.reset();
-    return false;
-  }
-
-  return false;
-}
-
-void UrgNode::scanThread()
-{
-  while (!close_scan_) {
-    if (!urg_) {
-      if (!connect()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        continue;  // Connect failed, sleep, try again.
-      }
-    }
-
-    if (calibrate_time_) {
-      calibrate_time_offset();
-    }
-
-    if (!urg_ || !rclcpp::ok()) {
-      continue;
-    }
-
-    // Before starting, update the status
-    updateStatus();
-
-    // Start the urgwidget
-    try {
-      // If the connection failed, don't try and connect
-      // pointer is invalid.
-      if (!urg_) {
-        continue;  // Return to top of main loop, not connected.
-      }
-      device_status_ = urg_->getSensorStatus();
-      urg_->start();
-      is_started_ = true;
-      RCLCPP_INFO(this->get_logger(), "Streaming data.");
-      // Clear the error count.
-      error_count_ = 0;
-    } catch (const std::runtime_error & e) {
-      RCLCPP_ERROR(this->get_logger(), "Error starting Hokuyo: %s", e.what());
-      urg_.reset();
-      rclcpp::sleep_for(std::chrono::seconds(1));
-      continue;  // Return to top of main loop
-    } catch (...) {
-      RCLCPP_ERROR(this->get_logger(), "Unknown error starting Hokuyo");
-      urg_.reset();
-      rclcpp::sleep_for(std::chrono::seconds(1));
-      continue;  // Return to top of main loop
-    }
-
-    while (!close_scan_) {
-      // Don't allow external access during grabbing the scan.
-      try {
-        std::unique_lock<std::mutex> lock(lidar_mutex_);
-        is_started_ = urg_->isStarted();
-        if (publish_multiecho_) {
-          sensor_msgs::msg::MultiEchoLaserScan msg;
-          if (urg_->grabScan(msg)) {
-            echoes_pub_->publish(msg);
-            echoes_freq_->tick();
-          } else {
-            RCLCPP_WARN(this->get_logger(), "Could not grab multi echo scan.");
-            device_status_ = urg_->getSensorStatus();
-            error_count_++;
+    // Existing publisher was described as latched, but did not use durable QoS.
+      rclcpp::PublisherOptions status_options;
+      status_options.use_intra_process_comm = rclcpp::IntraProcessSetting::Disable;
+      status_pub_ = create_publisher<urg_node_msgs::msg::Status>(
+      "laser_status", rclcpp::QoS(1).transient_local(), status_options);
+      using Service = rclcpp::Service<std_srvs::srv::Trigger>;
+      status_service_ = create_service<std_srvs::srv::Trigger>("update_laser_status",
+      [this](Service::SharedPtr service, std::shared_ptr<rmw_request_id_t> header,
+      std_srvs::srv::Trigger::Request::SharedPtr) {
+        const std::weak_ptr<Service> weak = service;
+        auto complete = [weak, header](bool success, const std::string & message) {
+          if (auto handle = weak.lock()) {
+            std_srvs::srv::Trigger::Response response;
+            response.success = success;
+            response.message = message;
+            try {
+              handle->send_response(*header, response);
+            } catch (const std::exception &) {
+            }
           }
-        } else {
-          sensor_msgs::msg::LaserScan msg;
-          if (urg_->grabScan(msg)) {
-            laser_pub_->publish(msg);
-            laser_freq_->tick();
-          } else {
-            RCLCPP_WARN(this->get_logger(), "Could not grab single echo scan.");
-            device_status_ = urg_->getSensorStatus();
-            error_count_++;
-          }
+        };
+        if (!enqueueStatus(complete)) {
+          complete(false, "Sensor not streaming, stopping, or a status request is already pending");
         }
-      } catch (...) {
-        RCLCPP_WARN(this->get_logger(), "Unknown error grabbing Hokuyo scan.");
-        error_count_++;
-      }
-
-      if (service_yield_) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        service_yield_ = false;
-      }
-
-      // Reestablish connection if things seem to have gone wrong.
-      if (error_count_ > error_limit_) {
-        RCLCPP_ERROR(this->get_logger(), "Error count exceeded limit, reconnecting.");
-        urg_.reset();
-        rclcpp::sleep_for(std::chrono::seconds(2));
-
-        break;  // Return to top of main loop
-      }
-    }
-  }
+      });
+      diagnostic_updater_.setHardwareID("not connected");
+      // Jazzy's updater prefixes only the node basename. Qualify tasks so two
+      // namespaced components cannot overwrite each other's aggregated health.
+      const std::string diagnostic_prefix = std::string(get_namespace()) == "/" ? "" :
+      std::string(get_namespace()) + "/";
+      diagnostic_updater_.add(diagnostic_prefix + "Hardware Status", this,
+      &UrgNode::populateDiagnosticsStatus);
+      diagnostic_updater_.add(diagnostic_prefix +
+      (config_.multiecho ? "Laser Echoes" : "Laser Scan"), this,
+      &UrgNode::populateFrequencyStatus);
+      parameters_callback_ = add_on_set_parameters_callback(
+      std::bind(&UrgNode::validateParameters, this, std::placeholders::_1));
+      post_parameters_callback_ = add_post_set_parameters_callback(
+      std::bind(&UrgNode::commitParameters, this, std::placeholders::_1));
+  });
 }
 
 void UrgNode::run()
 {
-  // Setup initial connection
-  connect();
+  std::call_once(run_once_, [this] {
+      std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+      if (!stop_.load()) {worker_ = std::thread(&UrgNode::worker, this);}
+  });
+}
 
-  // Stop diagnostics
-  if (!close_diagnostics_) {
-    close_diagnostics_ = true;
-    diagnostics_thread_.join();
+UrgNode::~UrgNode()
+{
+  shutdown();
+}
+
+void UrgNode::shutdown()
+{
+  stop_.store(true);
+  wake_.notify_all();
+  std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+  if (worker_.joinable()) {worker_.join();}
+}
+
+bool UrgNode::stopping()
+{
+  return stop_.load() || !get_node_base_interface()->get_context()->is_valid();
+}
+
+UrgNode::Config UrgNode::config() const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  return config_;
+}
+
+DriverSnapshot UrgNode::snapshot() const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  return snapshot_;
+}
+
+void UrgNode::applyParameters(Config & c, const std::vector<rclcpp::Parameter> & parameters)
+{
+  for (const auto & p : parameters) {
+    const auto & name = p.get_name();
+    if (name == "laser_frame_id") {c.frame = p.as_string();} else if (name == "error_limit") {
+      if (p.as_int() < 0 || p.as_int() > 1000000) {
+        throw std::invalid_argument("error_limit range 0..1000000");
+      }
+      c.error_limit = static_cast<int>(p.as_int());
+    } else if (name == "default_user_latency") {
+      c.latency = p.as_double();
+    } else if (name == "angle_min") {c.angle_min = p.as_double();} else if (name == "angle_max") {
+      c.angle_max = p.as_double();
+    } else if (name == "cluster") {
+      if (p.as_int() < 0 || p.as_int() > 99) {throw std::invalid_argument("cluster range 0..99");}
+      c.cluster = static_cast<int>(p.as_int());
+    } else if (name == "skip") {
+      if (p.as_int() < 0 || p.as_int() > 9) {throw std::invalid_argument("skip range 0..9");}
+      c.skip = static_cast<int>(p.as_int());
+    }
   }
+}
 
-  if (publish_multiecho_) {
-    echoes_freq_.reset(
-      new diagnostic_updater::HeaderlessTopicDiagnostic(
-        "Laser Echoes",
-        diagnostic_updater_,
-        FrequencyStatusParam(
-          &freq_min_, &freq_min_, diagnostics_tolerance_,
-          diagnostics_window_time_)));
+std::string UrgNode::validate(const Config & c)
+{
+  if (c.frame.empty()) {return "laser_frame_id must be nonempty";}
+  if (c.ip_port < 1 || c.ip_port > 65535) {return "ip_port range 1..65535";}
+  if (c.serial_port.empty() && c.ip_address.empty()) {return "A connection endpoint is required";}
+  if (c.serial_baud != 4800 && c.serial_baud != 9600 && c.serial_baud != 19200 &&
+    c.serial_baud != 38400 && c.serial_baud != 57600 && c.serial_baud != 115200)
+  {return "Unsupported serial_baud";}
+  if (c.error_limit < 0 || c.cluster < 0 || c.cluster > 99 || c.skip < 0 || c.skip > 9) {
+    return "Invalid error_limit, cluster or skip";
+  }
+  if (!std::isfinite(c.angle_min) || !std::isfinite(c.angle_max) ||
+    c.angle_min < -2 * M_PI || c.angle_max > 2 * M_PI || c.angle_min >= c.angle_max)
+  {return "Angles must be finite, ordered and within +/-2*pi";}
+  if (!std::isfinite(c.latency) || std::abs(c.latency) > 60) {return "Latency range +/-60 seconds";}
+  if (!std::isfinite(c.tolerance) || c.tolerance < 0 || c.tolerance >= 1 ||
+    !std::isfinite(c.window) || c.window < 0.1 || c.window > 300)
+  {return "Invalid diagnostics tolerance or window";}
+  if (c.connect_timeout < 1 || c.connect_timeout > 60000 || c.read_timeout < 1 ||
+    c.read_timeout > 60000 || c.initial_delay < 1 || c.max_delay < c.initial_delay ||
+    c.max_delay > 3600000 || !std::isfinite(c.multiplier) || c.multiplier < 1 ||
+    c.multiplier > 10 || !std::isfinite(c.jitter) || c.jitter < 0 || c.jitter > 1 ||
+    c.max_recoveries < 0 || c.max_recoveries > 10 || c.watchdog < 1 || c.watchdog > 60000 ||
+    c.stable_time < 1 || c.stable_time > 3600000 || c.log_throttle < 1)
+  {return "Invalid timeout, backoff, recovery or watchdog setting";}
+  return {};
+}
+
+rcl_interfaces::msg::SetParametersResult UrgNode::validateParameters(
+  const std::vector<rclcpp::Parameter> & parameters)
+{
+  rcl_interfaces::msg::SetParametersResult result;
+  try {
+    auto next = config();
+    applyParameters(next, parameters);
+    result.reason = validate(next);
+    const auto s = snapshot();
+    if (result.reason.empty() && s.step_angle > 0) {
+      const double first = std::clamp(next.angle_min, s.angle_min_limit, s.angle_max_limit);
+      const double last = std::clamp(next.angle_max, s.angle_min_limit, s.angle_max_limit);
+      const double count = std::round((last - s.angle_min_limit) / s.step_angle) -
+        std::round((first - s.angle_min_limit) / s.step_angle);
+      if (count < std::max(next.cluster, 1)) {
+        result.reason = "Requested geometry yields fewer than two beams on this sensor";
+      }
+    }
+    result.successful = result.reason.empty();
+  } catch (const std::exception & e) {
+    result.successful = false; result.reason = e.what();
+  }
+  return result;
+}
+
+void UrgNode::commitParameters(const std::vector<rclcpp::Parameter> & parameters)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  applyParameters(config_, parameters);  // Only committed parameter transactions reach here.
+  wake_.notify_all();
+}
+
+bool UrgNode::enqueueStatus(StatusCompletion completion)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (stop_.load() || snapshot_.state != ConnectionState::Streaming ||
+    status_in_progress_ || status_request_) {return false;}
+  status_request_ = std::move(completion);
+  wake_.notify_all();
+  return true;
+}
+
+void UrgNode::finishStatus(bool success, const std::string & reason)
+{
+  StatusCompletion completion;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    completion = std::move(status_request_);
+    status_request_ = {};
+    status_in_progress_ = false;
+  }
+  if (completion) {completion(success, reason);}
+}
+
+bool UrgNode::updateStatus()
+{
+  auto promise = std::make_shared<std::promise<bool>>();
+  auto future = promise->get_future();
+  if (!enqueueStatus([promise](bool success, const std::string &) {promise->set_value(success);})) {
+    return false;
+  }
+  // At most a scan read, QT, two II queries, AR00, DL00 and a start write.
+  const auto s = snapshot();
+  const int scan_budget = s.expected_frequency > 0 ?
+    static_cast<int>(std::ceil(2000.0 / s.expected_frequency)) : 0;
+  const int budget = std::max(config().read_timeout, scan_budget);
+  if (future.wait_for(Milliseconds(8 * budget + 100)) != std::future_status::ready) {
+    return false;
+  }
+  return future.get();
+}
+
+void UrgNode::setState(ConnectionState state)
+{
+  ConnectionState previous;
+  bool debug;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    previous = snapshot_.state;
+    snapshot_.state = state;
+    snapshot_.measurement_started = state == ConnectionState::Streaming;
+    snapshot_.measurement = state == ConnectionState::Streaming ? MeasurementState::Active :
+      ((state == ConnectionState::Disconnected || state == ConnectionState::Backoff) ?
+      MeasurementState::Stopped : MeasurementState::Unknown);
+    debug = config_.debug;
+    if (state != ConnectionState::Streaming) {snapshot_.actual_frequency = 0;}
+  }
+  if (debug && previous != state) {
+    RCLCPP_INFO(get_logger(), "state %s -> %s", stateName(previous), stateName(state));
+  }
+}
+
+void UrgNode::configure(URGCWrapper & device, const Config & c)
+{
+  double lower = c.angle_min, upper = c.angle_max;
+  if (!device.setAngleLimitsAndCluster(lower, upper, c.cluster)) {
+    throw std::runtime_error("Requested scan geometry has fewer than two beams or is unsupported");
+  }
+  device.setSkip(c.skip);
+  device.setFrameId(c.frame);
+  device.setUserLatency(c.latency);
+  std::lock_guard<std::mutex> lock(mutex_);
+  snapshot_.expected_frequency = 1.0 / (device.getScanPeriod() * (c.skip + 1));
+  snapshot_.angle_min_limit = device.getAngleMinLimit();
+  snapshot_.angle_max_limit = device.getAngleMaxLimit();
+  snapshot_.step_angle = device.getAngleIncrement() / std::max(c.cluster, 1);
+  snapshot_.user_latency = device.getUserLatency().seconds();
+  snapshot_.system_latency = device.getComputedLatency().seconds();
+}
+
+void UrgNode::queryStatus(URGCWrapper & device, const Config & c)
+{
+  if (!device.refreshStatus()) {throw std::runtime_error("II query failed");}
+  urg_node_msgs::msg::Status message;
+  if (c.detailed) {
+    URGStatus status;
+    if (!device.getAR00Status(status)) {
+      throw std::runtime_error("AR00 unsupported or invalid response");
+    }
+    message.operating_mode = status.operating_mode;
+    message.error_status = status.error_status;
+    message.error_code = status.error_code;
+    message.lockout_status = status.lockout_status;
+    UrgDetectionReport report;
+    if (device.getDL00Status(report)) {
+      message.area_number = report.area;
+      message.distance = report.distance;
+      message.angle = report.angle;
+    }
+  }
+  status_pub_->publish(message);
+  std::lock_guard<std::mutex> lock(mutex_);
+  snapshot_.device_status = device.getSensorStatus();
+  snapshot_.sensor_error = message.error_code;
+  snapshot_.lockout = message.lockout_status;
+}
+
+void UrgNode::worker() noexcept
+{
+  try {
+    auto c = config();
+    double backoff = c.initial_delay;
+    const auto seed = static_cast<uint32_t>(Steady::now().time_since_epoch().count()) ^
+      static_cast<uint32_t>(std::hash<std::string>{}(c.ip_address + c.serial_port));
+    std::mt19937 random(seed);  // Per instance; no entropy-device I/O on startup.
+    auto last_log = Steady::time_point::min();
+    const std::string endpoint = c.ip_address.empty() ? c.serial_port :
+      c.ip_address + ":" + std::to_string(c.ip_port);
+    auto log_failure = [&](const std::string & operation, const std::string & reason) {
+        const auto now = Steady::now();
+        if (last_log == Steady::time_point::min() ||
+          now - last_log >= Milliseconds(c.log_throttle))
+        {
+          const auto s = snapshot();
+          const double age = s.last_valid_scan == Steady::time_point{} ? -1.0 :
+          std::chrono::duration<double>(now - s.last_valid_scan).count();
+          RCLCPP_WARN(get_logger(),
+            "%s device=%s model=%s firmware=%s state=%s op=%s: %s "
+            "consecutive=%lu recovery=%lu reconnect=%lu scan_age=%.3fs",
+            endpoint.c_str(), s.device_id.c_str(), s.product.c_str(), s.firmware.c_str(),
+            stateName(s.state), operation.c_str(), reason.c_str(),
+            static_cast<uint64_t>(s.consecutive_errors),
+            static_cast<uint64_t>(s.recovery_attempts),
+            static_cast<uint64_t>(s.reconnect_attempts), age);
+          last_log = now;
+        }
+      };
+    while (!stopping()) {
+      std::unique_ptr<URGCWrapper> device;
+      try {
+        c = config();
+        setState(ConnectionState::Connecting);
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          ++snapshot_.reconnect_attempts;
+          snapshot_.last_operation = "open";
+        }
+        IOOptions options;
+        options.connection_timeout_ms = c.connect_timeout;
+        options.read_timeout_ms = c.read_timeout;
+        options.cancelled = [this] {return stopping();};
+        options.clock = get_clock();
+        bool intensity = c.intensity, multiecho = c.multiecho;
+        if (c.ip_address.empty()) {
+          device = std::make_unique<URGCWrapper>(SerialConnection{c.serial_port, c.serial_baud},
+            intensity, multiecho, get_logger(), c.debug, options);
+        } else {
+          device = std::make_unique<URGCWrapper>(EthernetConnection{c.ip_address, c.ip_port},
+            intensity, multiecho, get_logger(), c.debug, options);
+        }
+        setState(ConnectionState::Connected);
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          snapshot_.vendor = device->getVendorName();
+          snapshot_.product = device->getProductName();
+          snapshot_.firmware = device->getFirmwareVersion();
+          snapshot_.firmware_date = device->getFirmwareDate();
+          snapshot_.protocol = device->getProtocolVersion();
+          snapshot_.device_id = device->getDeviceID();
+          snapshot_.device_status = device->getSensorStatus();
+          snapshot_.sensor_error = 0;
+          snapshot_.lockout = false;
+        }
+        setState(ConnectionState::Configuring);
+        configure(*device, c);
+        if (c.calibrate && !stopping()) {
+          setState(ConnectionState::Calibrating);
+          device->computeLatency(10);
+          configure(*device, c);
+        }
+        if (c.detailed && !stopping()) {
+          try {
+            queryStatus(*device, c);
+          } catch (const std::exception & error) {
+            if (!device->canQuery()) {throw;}
+            log_failure("initial status", error.what());
+          }
+        }
+        if (stopping()) {break;}
+        setState(ConnectionState::Starting);
+        device->start();
+        bool first_scan = true, recovering = false;
+        int recoveries = 0;
+        auto stable_since = Steady::time_point{};
+        const auto started_at = Steady::now();
+        std::deque<Steady::time_point> scan_times;
+        sensor_msgs::msg::MultiEchoLaserScan echoes;
+        while (!stopping()) {
+          const auto next = config();
+          if (next.angle_min != c.angle_min || next.angle_max != c.angle_max ||
+            next.cluster != c.cluster || next.skip != c.skip)
+          {
+            setState(ConnectionState::Configuring);
+            device->stop();
+            configure(*device, next);
+            scan_times.clear();
+            stable_since = {};
+            device->start();
+            setState(ConnectionState::Starting);
+          } else {
+            device->setFrameId(next.frame);
+            device->setUserLatency(next.latency);
+          }
+          c = next;
+          {
+            std::lock_guard<std::mutex> lock(mutex_);
+            snapshot_.user_latency = c.latency;
+            status_in_progress_ = static_cast<bool>(status_request_);
+          }
+          bool query;
+          {std::lock_guard<std::mutex> lock(mutex_); query = status_in_progress_;}
+          if (query) {
+            // Requests admitted in STREAMING may become stale before worker acceptance.
+            if (snapshot().state != ConnectionState::Streaming) {
+              finishStatus(false, "Connection changed state before status request was processed");
+            } else {
+              setState(ConnectionState::Configuring);
+              std::string status_error;
+              try {
+                device->stop();
+                queryStatus(*device, c);
+              } catch (const std::exception & error) {
+                if (!device->canQuery()) {throw;}
+                status_error = error.what();
+              }
+              device->start();
+              setState(ConnectionState::Starting);
+              scan_times.clear();
+              stable_since = {};
+              finishStatus(status_error.empty(), status_error.empty() ?
+                "Status retrieved; awaiting validated measurement after restart" : status_error);
+            }
+          }
+          ScanResult result;
+          if (c.multiecho) {
+            result = device->acquireScan(echoes);
+            if (result.success && !stopping()) {echoes_pub_->publish(echoes);}
+          } else {
+            auto scan = std::make_unique<sensor_msgs::msg::LaserScan>();
+            result = device->acquireScan(*scan);
+            if (result.success && !stopping()) {laser_pub_->publish(std::move(scan));}
+          }
+          const auto now = Steady::now();
+          if (stopping()) {break;}
+          if (result.success) {
+            if (stable_since == Steady::time_point{}) {stable_since = now;}
+            scan_times.push_back(now);
+            while (scan_times.size() > 2 &&
+              std::chrono::duration<double>(now - scan_times.front()).count() > c.window)
+            {scan_times.pop_front();}
+            {
+              std::lock_guard<std::mutex> lock(mutex_);
+              ++snapshot_.scans;
+              snapshot_.consecutive_errors = 0;
+              snapshot_.last_valid_scan = now;
+              snapshot_.actual_frequency = scan_times.size() < 2 ? 0 :
+                (scan_times.size() - 1) /
+                std::chrono::duration<double>(now - scan_times.front()).count();
+              if (first_scan) {++snapshot_.successful_reconnects;}
+              if (recovering) {++snapshot_.successful_recoveries;}
+              snapshot_.last_operation = "scan";
+            }
+            if (first_scan && c.debug) {
+              RCLCPP_INFO(get_logger(), "%s delivering validated measurements", endpoint.c_str());
+            }
+            first_scan = recovering = false;
+            setState(ConnectionState::Streaming);
+            if (now - stable_since >= Milliseconds(c.stable_time)) {
+              backoff = c.initial_delay;
+              recoveries = 0;
+            }
+            continue;
+          }
+          stable_since = {};
+          scan_times.clear();
+          {
+            std::lock_guard<std::mutex> lock(mutex_);
+            snapshot_.last_error = result;
+            snapshot_.last_operation = "scan";
+            ++snapshot_.scan_errors;
+            ++snapshot_.consecutive_errors;
+            snapshot_.actual_frequency = 0;
+            if (result.category == ErrorCategory::Checksum) {++snapshot_.checksum_errors;}
+            if (result.category == ErrorCategory::Protocol ||
+              result.category == ErrorCategory::Sensor)
+            {
+              ++snapshot_.protocol_errors;
+            }
+            if (result.category == ErrorCategory::Timeout) {++snapshot_.timeouts;}
+          }
+          log_failure("scan",
+              "code=" + std::to_string(result.error_code) + " " + result.description +
+            " errno=" + std::to_string(result.transport_errno) + " read_ms=" +
+            std::to_string(std::chrono::duration<double, std::milli>(result.duration).count()));
+          const auto s = snapshot();
+          const double watchdog = std::max(c.watchdog / 1000.0, 3.0 / s.expected_frequency);
+          const auto reference = first_scan ? started_at : s.last_valid_scan;
+          const bool stalled = std::chrono::duration<double>(now - reference).count() >= watchdog;
+          // Even a timeout immediately degrades health. No II/status commands are issued here.
+          setState(ConnectionState::Starting);
+          if (!result.reconnect_required && !result.recovery_required && !stalled &&
+            s.consecutive_errors <= static_cast<uint64_t>(c.error_limit)) {continue;}
+          if (!result.reconnect_required && recoveries < c.max_recoveries) {
+            setState(ConnectionState::Recovering);
+            ++recoveries;
+            {std::lock_guard<std::mutex> lock(mutex_); ++snapshot_.recovery_attempts;}
+            if (device->recover() && !stopping()) {
+              device->start();
+              setState(ConnectionState::Starting);
+              recovering = true;
+              continue;
+            }
+          }
+          {std::lock_guard<std::mutex> lock(mutex_); ++snapshot_.connection_failures;}
+          break;
+        }
+        if (stopping() && device->isStarted()) {
+          // Cancellation makes this bounded; transport cleanup never requires QT success.
+          try {
+            device->stop();
+          } catch (const std::exception &) {
+          }
+        }
+      } catch (const std::exception & e) {
+        if (!stopping()) {
+          {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++snapshot_.connection_failures;
+            const auto * device_error = dynamic_cast<const DeviceError *>(&e);
+            if (device_error) {
+              snapshot_.last_error = device_error->result();
+              snapshot_.last_operation = device_error->result().operation;
+            } else {
+              snapshot_.last_error = ScanResult{};
+              snapshot_.last_error.category = ErrorCategory::Internal;
+              snapshot_.last_error.description = e.what();
+            }
+          }
+          log_failure(snapshot().last_operation, e.what());
+        }
+      } catch (...) {
+        if (!stopping()) {log_failure("worker", "Unknown exception; discarding connection");}
+      }
+      // Only this worker ever owns a wrapper, including failed/replaced connections.
+      device.reset();
+      finishStatus(false,
+          stopping() ? "Driver stopping" : "Connection failed during status request");
+      if (stopping()) {break;}
+      setState(ConnectionState::Backoff);
+      const double factor = std::uniform_real_distribution<double>(1.0 - c.jitter,
+          1.0 + c.jitter)(random);
+      const int delay = std::clamp(static_cast<int>(backoff * factor), 1, c.max_delay);
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        snapshot_.reconnect_backoff_ms = delay;
+        const auto deadline = Steady::now() + Milliseconds(delay);
+        while (!stopping() && Steady::now() < deadline) {
+          wake_.wait_until(lock, std::min(deadline, Steady::now() + Milliseconds(25)));
+        }
+      }
+      backoff = std::min(static_cast<double>(c.max_delay), backoff * c.multiplier);
+    }
+    setState(ConnectionState::Stopping);
+    finishStatus(false, "Driver stopping");
+    setState(ConnectionState::Disconnected);
+  } catch (const std::exception & e) {
+    RCLCPP_ERROR(get_logger(), "Worker exception contained: %s", e.what());
+    try {
+      setState(ConnectionState::Disconnected); finishStatus(false, e.what());
+    } catch (...) {
+    }
+  } catch (...) {
+    RCLCPP_ERROR(get_logger(), "Unknown worker exception contained");
+    try {
+      setState(ConnectionState::Disconnected); finishStatus(false, "Worker exception");
+    } catch (...) {
+    }
+  }
+}
+
+void UrgNode::populateFrequencyStatus(diagnostic_updater::DiagnosticStatusWrapper & stat)
+{
+  populateDiagnosticsStatus(stat);  // Same freshness gate; no device I/O.
+  const auto s = snapshot();
+  stat.add("Actual frequency (Hz)", s.actual_frequency);
+  stat.add("Target frequency (Hz)", s.expected_frequency);
+  stat.add("Events since startup", s.scans);
+}
+
+void UrgNode::populateDiagnosticsStatus(diagnostic_updater::DiagnosticStatusWrapper & stat)
+{
+  const auto s = snapshot();
+  const auto c = config();
+  const auto now = Steady::now();
+  const double age = s.last_valid_scan == Steady::time_point{} ? -1 :
+  std::chrono::duration<double>(now - s.last_valid_scan).count();
+  const double watchdog = s.expected_frequency > 0 ?
+    std::max(c.watchdog / 1000.0, 3.0 / s.expected_frequency) : c.watchdog / 1000.0;
+  using Status = diagnostic_msgs::msg::DiagnosticStatus;
+  stat.hardware_id = s.device_id.empty() ? "not connected" : s.device_id;
+  if (s.state != ConnectionState::Streaming || age < 0 || age > watchdog || s.consecutive_errors) {
+    stat.summary(Status::ERROR, std::string(stateName(s.state)) + ": no healthy validated stream");
+  } else if (s.sensor_error || s.lockout) {
+    stat.summary(Status::ERROR, "Sensor reports an error or lockout");
+  } else if (s.actual_frequency < s.expected_frequency * (1 - c.tolerance)) {
+    stat.summary(Status::WARN, "Validated scan frequency below expected rate");
   } else {
-    laser_freq_.reset(
-      new diagnostic_updater::HeaderlessTopicDiagnostic(
-        "Laser Scan",
-        diagnostic_updater_,
-        FrequencyStatusParam(
-          &freq_min_, &freq_min_, diagnostics_tolerance_,
-          diagnostics_window_time_)));
+    stat.summary(Status::OK, "Streaming validated measurements");
   }
-
-  //// Now that we are setup, kick off diagnostics.
-  close_diagnostics_ = false;
-  diagnostics_thread_ = std::thread(std::bind(&UrgNode::updateDiagnostics, this));
-
-  // Start scanning now that everything is configured.
-  close_scan_ = false;
-  scan_thread_ = std::thread(std::bind(&UrgNode::scanThread, this));
+  stat.add("Connection State", stateName(s.state));
+  stat.add("Measurement Started", s.measurement_started);
+  stat.add("Measurement State", s.measurement == MeasurementState::Active ? "ACTIVE" :
+    (s.measurement == MeasurementState::Stopped ? "STOPPED" : "UNKNOWN"));
+  stat.add("IP Address", c.ip_address);
+  stat.add("IP Port", c.ip_port);
+  stat.add("Serial Port", c.serial_port);
+  stat.add("Serial Baud", c.serial_baud);
+  stat.add("Vendor Name", s.vendor);
+  stat.add("Product Name", s.product);
+  stat.add("Firmware Version", s.firmware);
+  stat.add("Firmware Date", s.firmware_date);
+  stat.add("Protocol Version", s.protocol);
+  stat.add("Device ID", s.device_id);
+  stat.add("Device Status", s.device_status);
+  stat.add("Computed Latency", s.system_latency);
+  stat.add("User Time Offset", s.user_latency);
+  stat.add("Lidar Error Code", s.sensor_error);
+  stat.add("Locked out", s.lockout);
+  stat.add("Expected Scan Frequency", s.expected_frequency);
+  stat.add("Actual Scan Frequency", s.actual_frequency);
+  stat.add("Seconds Since Valid Scan", age);
+  stat.add("Last Error", s.last_error.description);
+  stat.add("Last URG Error Code", s.last_error.error_code);
+  stat.add("Last Transport Errno", s.last_error.transport_errno);
+  stat.add("Last SCIP Status", s.last_error.sensor_status);
+  stat.add("Last Operation", s.last_operation);
+  stat.add("Last Read Duration ms",
+      std::chrono::duration<double, std::milli>(s.last_error.duration).count());
+  stat.add("Valid Scans", s.scans);
+  stat.add("Consecutive Scan Errors", s.consecutive_errors);
+  stat.add("Scan Retrieve Error Count", s.scan_errors);
+  stat.add("Checksum Errors", s.checksum_errors);
+  stat.add("Read Timeouts", s.timeouts);
+  stat.add("Protocol Errors", s.protocol_errors);
+  stat.add("Connection Failures", s.connection_failures);
+  stat.add("Recovery Attempts", s.recovery_attempts);
+  stat.add("Successful Recoveries", s.successful_recoveries);
+  stat.add("Reconnect Attempts", s.reconnect_attempts);
+  stat.add("Successful Reconnects", s.successful_reconnects);
+  stat.add("Reconnect Backoff ms", s.reconnect_backoff_ms);
+  stat.add("Driver Uptime seconds", std::chrono::duration<double>(now - start_time_).count());
 }
 }  // namespace urg_node
 
